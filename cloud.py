@@ -6,15 +6,15 @@ def G(p):
  except TypeError:
   return requests.get(cfg.W+p,headers=h)
 def wo(h):
- s=socket.socket()
- s.settimeout(10)
- s.connect(socket.getaddrinfo(h,443)[0][-1])
+ raw=socket.socket()
+ raw.settimeout(10)
+ raw.connect(socket.getaddrinfo(h,443)[0][-1])
  try:
   c=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
   c.verify_mode=ssl.CERT_NONE
-  s=c.wrap_socket(s,server_hostname=h)
+  s=c.wrap_socket(raw,server_hostname=h)
  except AttributeError:
-  s=ssl.wrap_socket(s,server_hostname=h)
+  s=ssl.wrap_socket(raw,server_hostname=h)
  k=binascii.b2a_base64(os.urandom(16)).strip().decode()
  q='GET /d/ws HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\nX-Key: %s\r\n\r\n'
  s.write((q%(h,k,cfg.DK)).encode())
@@ -28,45 +28,54 @@ def wo(h):
    raise OSError('hs')
  if b' 101 ' not in b.split(b'\r\n')[0]+b' ':
   raise OSError('hs '+str(b[:24]))
- return s
-def wf(s,op,d):
+ raw.setblocking(False)
+ return (s,raw)
+def wf(c,op,d):
  n=len(d)
  m=os.urandom(4)
- s.write(bytes([0x80|op,0x80|n])+m+bytes([d[i]^m[i&3] for i in range(n)]))
-def ws_send(s,t):
- wf(s,1,t.encode())
-def rn(s,n):
- b=b''
- while len(b)<n:
-  x=s.read(n-len(b))
-  if not x:
-   raise OSError('closed')
-  b+=x
- return b
-def ws_recv(s):
- s.settimeout(0.3)
+ c[1].settimeout(5)
+ c[0].write(bytes([0x80|op,0x80|n])+m+bytes([d[i]^m[i&3] for i in range(n)]))
+ c[1].setblocking(False)
+def ws_send(c,t):
+ wf(c,1,t.encode())
+def rd(c,n):
  try:
-  x=s.read(1)
+  return c[0].read(n)
  except OSError as e:
   if e.args and e.args[0] in (110,11,116):
    return None
   raise
+def rn(c,n):
+ b=b''
+ t=time.ticks_ms()
+ while len(b)<n:
+  x=rd(c,n-len(b))
+  if x is None:
+   if time.ticks_diff(time.ticks_ms(),t)>5000:
+    raise OSError('rt')
+   time.sleep_ms(5)
+   continue
+  if not x:
+   raise OSError('closed')
+  b+=x
+ return b
+def ws_recv(c):
+ x=rd(c,1)
  if x is None:
   return None
  if not x:
   raise OSError('closed')
- s.settimeout(5)
  op=x[0]&15
- n=rn(s,1)[0]&127
+ n=rn(c,1)[0]&127
  if n==126:
-  n=int.from_bytes(rn(s,2),'big')
+  n=int.from_bytes(rn(c,2),'big')
  elif n==127:
   raise OSError('big')
- d=rn(s,n) if n else b''
+ d=rn(c,n) if n else b''
  if op==8:
   raise OSError('close')
  if op==9:
-  wf(s,10,d[:100])
+  wf(c,10,d[:100])
   return None
  if op==1:
   return d.decode()
@@ -122,10 +131,9 @@ def run(g):
    machine.reset()
  def wsmode():
   s=None
-  okc=0
+  t0=time.ticks_ms()
   try:
    s=wo(h)
-   okc=1
    print('ws up')
    lg[0]=lambda:ws_send(s,'l')
    sent=''
@@ -142,16 +150,18 @@ def run(g):
     t=ws_recv(s)
     if t:
      cmd(t)
+    elif t is None:
+     time.sleep_ms(30)
     if not w.isconnected():
      raise OSError('wifi')
   except Exception as e:
    print('ws',e)
   lg[0]=plog
   try:
-   s.close()
+   s[0].close()
   except Exception:
    pass
-  return okc
+  return s is not None and time.ticks_diff(time.ticks_ms(),t0)>20000
  def pollonce():
   fl()
   r=G('/d/poll?s='+''.join(g['st']))
