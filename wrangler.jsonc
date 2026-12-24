@@ -6,7 +6,7 @@
     {
       "binding": "DB",
       "database_name": "vending-db",
-      "database_id": "PASTE-D1-DATABASE-ID-HERE"
+      "database_id": "873fca9b-67d0-4d4a-a7f8-83f697bcd3d7"
     }
   ],
   "vars": { "TZ_H": "6", "COOLDOWN_MS": "5000" }
