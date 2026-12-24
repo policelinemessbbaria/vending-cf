@@ -1,0 +1,5 @@
+{
+  "name": "vending",
+  "private": true,
+  "devDependencies": { "wrangler": "^4.50.0" }
+}
