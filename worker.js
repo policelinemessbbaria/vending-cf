@@ -1,5 +1,7 @@
 // Vending machine server (Cloudflare Worker + D1). Step 1: board polls every ~1.5 s.
 // Secrets (Cloudflare dashboard -> Settings -> Variables and Secrets): DEVICE_KEY, ADMIN_PASSWORD
+import { DurableObject } from 'cloudflare:workers';
+
 const enc = new TextEncoder();
 const hex = (b) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, '0')).join('');
 async function hmac(key, msg) {
@@ -34,6 +36,96 @@ async function init(env) {
     d.prepare('INSERT OR IGNORE INTO auth (id) VALUES (1)'),
   ]);
   ready = true;
+}
+
+// ---------- WebSocket hub (Durable Object); polling still works as fallback ----------
+function hub(env) {
+  return env.HUB ? env.HUB.get(env.HUB.idFromName('main')) : null;
+}
+async function hubAlive(env) {
+  try {
+    const h = hub(env);
+    return h ? await h.alive() : false;
+  } catch (e) {
+    return false;
+  }
+}
+async function hubSend(env, m) {
+  try {
+    const h = hub(env);
+    return h ? await h.send(m) : false;
+  } catch (e) {
+    return false;
+  }
+}
+
+export class Hub extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
+  }
+  async fetch(req) {
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+    for (const w of this.ctx.getWebSockets()) {
+      try {
+        w.close(1000, 'replaced');
+      } catch (e) {}
+    }
+    this.ctx.acceptWebSocket(server);
+    server.serializeAttachment({ t: Date.now() });
+    return new Response(null, { status: 101, webSocket: client });
+  }
+  live() {
+    const now = Date.now();
+    const out = [];
+    for (const w of this.ctx.getWebSockets()) {
+      let last = 0;
+      try {
+        const a = w.deserializeAttachment();
+        last = (a && a.t) || 0;
+      } catch (e) {}
+      try {
+        const ts = this.ctx.getWebSocketAutoResponseTimestamp(w);
+        if (ts) last = Math.max(last, ts.getTime());
+      } catch (e) {}
+      if (now - last < 40000) out.push(w);
+    }
+    return out;
+  }
+  async alive() {
+    return this.live().length > 0;
+  }
+  async send(m) {
+    let ok = false;
+    for (const w of this.live()) {
+      try {
+        w.send(m);
+        ok = true;
+      } catch (e) {}
+    }
+    return ok;
+  }
+  async webSocketMessage(ws, msg) {
+    if (typeof msg !== 'string') return;
+    const d = this.env.DB;
+    if (msg.startsWith('s:')) {
+      const v = msg.slice(2);
+      if (/^[01]{1,40}$/.test(v)) await d.prepare('UPDATE state SET stock=?1 WHERE id=1 AND stock<>?1').bind(v).run();
+    } else if (msg === 'l') {
+      await d.prepare("INSERT INTO log (ts, kind) VALUES (?1, 'local')").bind(Date.now()).run();
+    }
+  }
+  async webSocketClose(ws, code) {
+    try {
+      ws.close(code >= 1000 && code < 5000 && code !== 1005 && code !== 1006 && code !== 1015 ? code : 1000, 'bye');
+    } catch (e) {}
+  }
+  async webSocketError(ws) {
+    try {
+      ws.close(1011, 'error');
+    } catch (e) {}
+  }
 }
 
 const HDR = {
@@ -93,8 +185,13 @@ async function route(req, env) {
   if (m === 'GET' && p === '/api/status') return json(await publicStatus(env));
   if (m === 'POST' && p === '/api/push') return push(env);
 
-  if (p === '/d/poll' || p === '/d/log') {
+  if (p === '/d/poll' || p === '/d/log' || p === '/d/ws') {
     if (!env.DEVICE_KEY || !(await same(req.headers.get('X-Key'), env.DEVICE_KEY))) return text('DENY', 403);
+    if (p === '/d/ws') {
+      if ((req.headers.get('Upgrade') || '').toLowerCase() !== 'websocket') return text('Expected websocket', 426);
+      const h = hub(env);
+      return h ? h.fetch(req) : text('No hub', 501);
+    }
     return p === '/d/poll' ? poll(env, url) : devLog(env);
   }
 
@@ -122,7 +219,7 @@ function cooldown(env) {
 async function publicStatus(env) {
   const s = await getState(env);
   const now = Date.now();
-  const online = s.seen > 0 && now - s.seen < ONLINE_MS;
+  const online = (s.seen > 0 && now - s.seen < ONLINE_MS) || (await hubAlive(env));
   const soldout = s.stock.length > 0 && !s.stock.includes('1');
   return { online, soldout };
 }
@@ -130,14 +227,18 @@ async function push(env) {
   const now = Date.now();
   const cd = cooldown(env);
   const d = env.DB;
+  const alive = await hubAlive(env);
   const r = await d.batch([
-    d.prepare("UPDATE state SET last_push=?1 WHERE id=1 AND last_push<=?2 AND seen>=?3 AND instr(stock,'1')>0").bind(now, now - cd, now - ONLINE_MS),
+    d.prepare("UPDATE state SET last_push=?1 WHERE id=1 AND last_push<=?2 AND seen>=?3 AND instr(stock,'1')>0").bind(now, now - cd, alive ? 0 : now - ONLINE_MS),
     d.prepare("INSERT INTO cmds (type, at) SELECT 'GO', ?1 WHERE changes()=1").bind(now),
     d.prepare("INSERT INTO log (ts, kind) SELECT ?1, 'remote' WHERE changes()=1").bind(now),
   ]);
-  if (r[0].meta.changes === 1) return json({ ok: true, msg: 'প্যাকেট আসছে! কয়েক সেকেন্ড অপেক্ষা করুন।', wait: Math.ceil(cd / 1000) });
+  if (r[0].meta.changes === 1) {
+    if (await hubSend(env, 'GO')) await d.prepare("DELETE FROM cmds WHERE type='GO' AND at=?1").bind(now).run();
+    return json({ ok: true, msg: 'প্যাকেট আসছে! কয়েক সেকেন্ড অপেক্ষা করুন।', wait: Math.ceil(cd / 1000) });
+  }
   const s = await getState(env);
-  if (!(s.seen > 0 && now - s.seen < ONLINE_MS)) return json({ ok: false, msg: 'মেশিন এখন সংযুক্ত নেই। একটু পরে চেষ্টা করুন।' }, 503);
+  if (!alive && !(s.seen > 0 && now - s.seen < ONLINE_MS)) return json({ ok: false, msg: 'মেশিন এখন সংযুক্ত নেই। একটু পরে চেষ্টা করুন।' }, 503);
   if (!s.stock.includes('1')) return json({ ok: false, msg: 'দুঃখিত, প্যাকেট শেষ।' }, 503);
   const wait = Math.max(1, Math.ceil((s.last_push + cd - now) / 1000));
   return json({ ok: false, msg: 'একটু অপেক্ষা করুন (' + wait + ' সেকেন্ড)।', wait }, 429);
@@ -201,12 +302,14 @@ async function adminState(env) {
     d.prepare('DELETE FROM log WHERE ts<?1').bind(now - 90 * 86400000),
   ]);
   const s = r[0].results[0];
+  const ws = await hubAlive(env);
   const today = { remote: 0, local: 0 };
   for (const x of r[1].results) today[x.kind] = x.c;
   return json({
     ok: true,
     stock: s.stock,
-    online: s.seen > 0 && now - s.seen < ONLINE_MS,
+    online: ws || (s.seen > 0 && now - s.seen < ONLINE_MS),
+    ws,
     age: s.seen ? Math.round((now - s.seen) / 1000) : null,
     today,
     log: r[2].results,
@@ -219,6 +322,10 @@ async function adminCmd(env, type, kind, msg) {
     d.prepare('INSERT INTO cmds (type, at) VALUES (?1, ?2)').bind(type, now),
     d.prepare('INSERT INTO log (ts, kind) VALUES (?1, ?2)').bind(now, kind),
   ]);
+  if (await hubSend(env, type)) {
+    await d.prepare('DELETE FROM cmds WHERE type=?1 AND at=?2').bind(type, now).run();
+    if (type === 'RB') await d.prepare("DELETE FROM cmds WHERE type='GO'").run();
+  }
   return json({ ok: true, msg });
 }
 
@@ -261,7 +368,7 @@ const ADMIN =
   'function ld(){fetch("/admin/api/state").then(function(r){if(r.status==401){location.reload();return}return r.json()}).then(function(j){' +
   'if(!j)return;var h="<b>স্টক</b><br>";for(var i=0;i<j.stock.length;i+=2)h+="মোটর "+(i/2+1)+": সামনে "+(j.stock[i]=="1"?"আছে":"নেই")+", পেছনে "+(j.stock[i+1]=="1"?"আছে":"নেই")+"<br>";' +
   'if(!j.stock)h+="এখনো তথ্য আসেনি<br>";' +
-  'h+="<br><b>বোর্ড:</b> "+(j.online?"সংযুক্ত":"বিচ্ছিন্ন")+(j.age!==null?" (শেষ "+j.age+" সেকেন্ড আগে)":"")+"<br>";' +
+  'h+="<br><b>বোর্ড:</b> "+(j.ws?"সংযুক্ত (লাইভ)":j.online?"সংযুক্ত (পোলিং)":"বিচ্ছিন্ন")+(!j.ws&&j.age!==null?" (শেষ "+j.age+" সেকেন্ড আগে)":"")+"<br>";' +
   'h+="<b>আজকের বিক্রি:</b> "+(j.today.remote+j.today.local)+" (দূর "+j.today.remote+", লোকাল "+j.today.local+")<br><br><b>শেষ ঘটনা</b><br>";' +
   'j.log.forEach(function(x){h+=new Date(x.ts).toLocaleString("bn-BD")+" — "+(K[x.kind]||x.kind)+"<br>"});s.innerHTML=h}).catch(function(){s.textContent="লোড হয়নি"})}' +
   'ld();setInterval(function(){if(!document.hidden&&n++<40)ld()},15000);rf.onclick=ld;' +
