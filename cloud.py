@@ -138,11 +138,11 @@ def run(g):
    lastid[0]=i
    pend[0]=i
    g['req']=1
-  elif t=='RF':
-   print('RF')
+  elif t[:2]=='RF':
+   print('RF',t)
    while g['busy']:
     time.sleep_ms(200)
-   g['rf'](b'/ra')
+   g['rf'](b'/r'+(t[2:3].encode() if t[2:3] else b'a'))
   elif t=='RB':
    print('RB')
    while g['busy']:
