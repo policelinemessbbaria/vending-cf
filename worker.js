@@ -31,9 +31,9 @@ async function init(env) {
     d.prepare('CREATE TABLE IF NOT EXISTS cmds (id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, at INTEGER NOT NULL)'),
     d.prepare('CREATE TABLE IF NOT EXISTS log (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, kind TEXT NOT NULL)'),
     d.prepare('CREATE INDEX IF NOT EXISTS log_ts ON log (ts)'),
-    d.prepare('CREATE TABLE IF NOT EXISTS auth (id INTEGER PRIMARY KEY, fails INTEGER NOT NULL DEFAULT 0, locked INTEGER NOT NULL DEFAULT 0)'),
+    d.prepare('CREATE TABLE IF NOT EXISTS auth_ip (ip TEXT PRIMARY KEY, fails INTEGER NOT NULL DEFAULT 0, locked INTEGER NOT NULL DEFAULT 0, ts INTEGER NOT NULL DEFAULT 0)'),
+    d.prepare('CREATE TABLE IF NOT EXISTS acks (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, ok INTEGER NOT NULL)'),
     d.prepare('INSERT OR IGNORE INTO state (id) VALUES (1)'),
-    d.prepare('INSERT OR IGNORE INTO auth (id) VALUES (1)'),
   ]);
   ready = true;
 }
@@ -112,6 +112,8 @@ export class Hub extends DurableObject {
     if (msg.startsWith('s:')) {
       const v = msg.slice(2);
       if (/^[01]{1,40}$/.test(v)) await d.prepare('UPDATE state SET stock=?1 WHERE id=1 AND stock<>?1').bind(v).run();
+    } else if (/^[af]:\d{1,12}$/.test(msg)) {
+      await recordAck(this.env, Number(msg.slice(2)), msg[0] === 'a');
     } else if (msg === 'l') {
       await d.prepare("INSERT INTO log (ts, kind) VALUES (?1, 'local')").bind(Date.now()).run();
     }
@@ -185,13 +187,14 @@ async function route(req, env) {
   if (m === 'GET' && p === '/api/status') return json(await publicStatus(env));
   if (m === 'POST' && p === '/api/push') return push(env);
 
-  if (p === '/d/poll' || p === '/d/log' || p === '/d/ws') {
+  if (p === '/d/poll' || p === '/d/log' || p === '/d/ws' || p === '/d/ack') {
     if (!env.DEVICE_KEY || !(await same(req.headers.get('X-Key'), env.DEVICE_KEY))) return text('DENY', 403);
     if (p === '/d/ws') {
       if ((req.headers.get('Upgrade') || '').toLowerCase() !== 'websocket') return text('Expected websocket', 426);
       const h = hub(env);
       return h ? h.fetch(req) : text('No hub', 501);
     }
+    if (p === '/d/ack') return recordAck(env, Number(url.searchParams.get('id')), url.searchParams.get('r') === '1');
     return p === '/d/poll' ? poll(env, url) : devLog(env);
   }
 
@@ -231,10 +234,10 @@ async function push(env) {
   const r = await d.batch([
     d.prepare("UPDATE state SET last_push=?1 WHERE id=1 AND last_push<=?2 AND seen>=?3 AND instr(stock,'1')>0").bind(now, now - cd, alive ? 0 : now - ONLINE_MS),
     d.prepare("INSERT INTO cmds (type, at) SELECT 'GO', ?1 WHERE changes()=1").bind(now),
-    d.prepare("INSERT INTO log (ts, kind) SELECT ?1, 'remote' WHERE changes()=1").bind(now),
   ]);
   if (r[0].meta.changes === 1) {
-    if (await hubSend(env, 'GO')) await d.prepare("DELETE FROM cmds WHERE type='GO' AND at=?1").bind(now).run();
+    const oid = r[1].meta.last_row_id;
+    if (await hubSend(env, 'GO:' + oid)) await d.prepare('DELETE FROM cmds WHERE id=?1').bind(oid).run();
     return json({ ok: true, msg: 'প্যাকেট আসছে! কয়েক সেকেন্ড অপেক্ষা করুন।', wait: Math.ceil(cd / 1000) });
   }
   const s = await getState(env);
@@ -253,14 +256,25 @@ async function poll(env, url) {
   if (/^[01]{1,40}$/.test(s)) st.push(d.prepare('UPDATE state SET stock=?1 WHERE id=1 AND stock<>?1').bind(s));
   st.push(d.prepare('UPDATE state SET seen=?1 WHERE id=1 AND seen<?2').bind(now, now - SEEN_STEP));
   st.push(
-    d.prepare("DELETE FROM cmds WHERE id=(SELECT id FROM cmds ORDER BY CASE type WHEN 'RB' THEN 0 WHEN 'RF' THEN 1 ELSE 2 END, id LIMIT 1) RETURNING type, at")
+    d.prepare("DELETE FROM cmds WHERE id=(SELECT id FROM cmds ORDER BY CASE type WHEN 'RB' THEN 0 WHEN 'RF' THEN 1 ELSE 2 END, id LIMIT 1) RETURNING id, type, at")
   );
   const res = await d.batch(st);
   const row = (res[res.length - 1].results || [])[0];
   if (!row) return text('NO');
   if (now - row.at > (TTL[row.type] || 60000)) return text('NO');
   if (row.type === 'RB') await d.prepare("DELETE FROM cmds WHERE type='GO'").run();
-  return text(row.type);
+  return text(row.type === 'GO' ? 'GO:' + row.id : row.type);
+}
+async function recordAck(env, id, ok) {
+  if (!Number.isInteger(id) || id < 1) return text('BAD', 400);
+  const now = Date.now();
+  const d = env.DB;
+  await d.batch([
+    d.prepare('INSERT OR IGNORE INTO acks (id, ts, ok) VALUES (?1, ?2, ?3)').bind(id, now, ok ? 1 : 0),
+    d.prepare('INSERT INTO log (ts, kind) SELECT ?1, ?2 WHERE changes()=1').bind(now, ok ? 'remote' : 'fail'),
+    d.prepare('DELETE FROM acks WHERE ts<?1').bind(now - 90 * 86400000),
+  ]);
+  return text('OK');
 }
 async function devLog(env) {
   await env.DB.prepare("INSERT INTO log (ts, kind) VALUES (?1, 'local')").bind(Date.now()).run();
@@ -273,18 +287,22 @@ async function login(req, env, url) {
   if (!env.ADMIN_PASSWORD) return json({ ok: false, msg: 'পাসওয়ার্ড সেট করা নেই' }, 500);
   const now = Date.now();
   const d = env.DB;
-  const a = await d.prepare('SELECT fails, locked FROM auth WHERE id=1').first();
+  const ip = (req.headers.get('CF-Connecting-IP') || 'unknown').slice(0, 64);
+  const a = (await d.prepare('SELECT fails, locked FROM auth_ip WHERE ip=?1').bind(ip).first()) || { fails: 0, locked: 0 };
   if (a.locked > now) return json({ ok: false, msg: 'অনেকবার ভুল। ' + Math.ceil((a.locked - now) / 60000) + ' মিনিট পরে চেষ্টা করুন।' }, 429);
   let pw = '';
   try {
     pw = ((await req.formData()).get('password') || '').toString();
   } catch (e) {}
   if (!(await same(pw, env.ADMIN_PASSWORD))) {
-    if (a.fails + 1 >= 5) await d.prepare('UPDATE auth SET fails=0, locked=?1 WHERE id=1').bind(now + 15 * 60000).run();
-    else await d.prepare('UPDATE auth SET fails=fails+1 WHERE id=1').run();
+    const lock = a.fails + 1 >= 5;
+    await d.batch([
+      d.prepare('INSERT INTO auth_ip (ip, fails, locked, ts) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(ip) DO UPDATE SET fails=?2, locked=?3, ts=?4').bind(ip, lock ? 0 : a.fails + 1, lock ? now + 15 * 60000 : 0, now),
+      d.prepare('DELETE FROM auth_ip WHERE ts<?1').bind(now - 86400000),
+    ]);
     return json({ ok: false, msg: 'ভুল পাসওয়ার্ড' }, 401);
   }
-  if (a.fails) await d.prepare('UPDATE auth SET fails=0 WHERE id=1').run();
+  if (a.fails) await d.prepare('DELETE FROM auth_ip WHERE ip=?1').bind(ip).run();
   const exp = now + 7 * 86400000;
   return json({ ok: true }, 200, {
     'Set-Cookie': 'vs=' + (await token(env, exp)) + '; Path=/admin; Max-Age=604800; HttpOnly; Secure; SameSite=Strict',
@@ -364,7 +382,7 @@ const ADMIN =
   '<button class="b r" data-u="/admin/api/reboot" data-t="রিবুট">রিবুট</button></div><p id=m></p>' +
   '<button id=rf style="font-size:18px;padding:10px 16px;background:#555">রিফ্রেশ</button> ' +
   '<button id=lo style="font-size:18px;padding:10px 16px;background:#555">লগআউট</button><script>' +
-  'var K={remote:"দূর",local:"লোকাল",refill:"রিফিল",reboot:"রিবুট"};var cur=null,n=0;' +
+  'var K={remote:"দূর",local:"লোকাল",refill:"রিফিল",reboot:"রিবুট",fail:"ব্যর্থ"};var cur=null,n=0;' +
   'function ld(){fetch("/admin/api/state").then(function(r){if(r.status==401){location.reload();return}return r.json()}).then(function(j){' +
   'if(!j)return;var h="<b>স্টক</b><br>";for(var i=0;i<j.stock.length;i+=2)h+="মোটর "+(i/2+1)+": সামনে "+(j.stock[i]=="1"?"আছে":"নেই")+", পেছনে "+(j.stock[i+1]=="1"?"আছে":"নেই")+"<br>";' +
   'if(!j.stock)h+="এখনো তথ্য আসেনি<br>";' +
