@@ -42,10 +42,14 @@ async function init(env) {
     d.prepare('CREATE TABLE IF NOT EXISTS tfail (ip TEXT PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, until INTEGER NOT NULL DEFAULT 0, ts INTEGER NOT NULL DEFAULT 0)'),
     d.prepare("INSERT OR IGNORE INTO settings (k, v) VALUES ('price', '0')"),
     d.prepare("INSERT OR IGNORE INTO settings (k, v) VALUES ('wa', '8801614962727')"),
+    d.prepare("INSERT OR IGNORE INTO settings (k, v) VALUES ('low', '5')"),
     d.prepare('INSERT OR IGNORE INTO state (id) VALUES (1)'),
   ]);
   try {
     await d.prepare('ALTER TABLE log ADD COLUMN info TEXT').run();
+  } catch (e) {}
+  try {
+    await d.prepare('ALTER TABLE cust ADD COLUMN given_at INTEGER').run();
   } catch (e) {}
   ready = true;
 }
@@ -220,6 +224,7 @@ async function route(req, env) {
       return json({ ok: true }, 200, { 'Set-Cookie': 'vs=; Path=/admin; Max-Age=0; HttpOnly; Secure; SameSite=Strict' });
     if (p === '/admin/api/state' && m === 'GET') return adminState(env);
     if (p === '/admin/api/customers' && m === 'GET') return adminCustomers(env);
+    if (p === '/admin/api/ready' && m === 'GET') return adminReady(env);
     if (p === '/admin/api/customer' && m === 'GET') return adminCustomer(env, Number(url.searchParams.get('id')));
     if (m === 'POST' && p.startsWith('/admin/api/c/')) return adminCustAction(req, env, p.slice(13));
     if (p === '/admin/api/settings' && m === 'POST') return adminSettings(req, env);
@@ -418,6 +423,8 @@ async function adminState(env) {
     online: ws || (s.seen > 0 && now - s.seen < ONLINE_MS),
     ws,
     price: Number(await setting(env, 'price')),
+    ready: (await env.DB.prepare("SELECT COUNT(*) AS n FROM cust WHERE status='ready'").first()).n,
+    low: Number(await setting(env, 'low')),
     wa: await setting(env, 'wa'),
     age: s.seen ? Math.round((now - s.seen) / 1000) : null,
     today,
@@ -431,7 +438,7 @@ const CUST_SQL =
   "(SELECT COALESCE(SUM(amount),0) FROM pay WHERE cust_id=c.id) AS paid, " +
   "(SELECT COUNT(*) FROM orders WHERE cust_id=c.id AND state='sent' AND ts>?1) AS pend FROM cust c ";
 async function adminCustomers(env) {
-  const r = await env.DB.prepare(CUST_SQL + 'ORDER BY c.id DESC LIMIT 300').bind(Date.now() - PEND_MS).all();
+  const r = await env.DB.prepare(CUST_SQL + "WHERE c.status<>'ready' ORDER BY c.id DESC LIMIT 300").bind(Date.now() - PEND_MS).all();
   return json({ ok: true, list: r.results });
 }
 async function adminCustomer(env, id) {
@@ -486,6 +493,26 @@ async function adminCustAction(req, env, act) {
     await d.batch(st);
     return json({ ok: true, token: tok });
   }
+  if (act === 'gen') {
+    const count = Number(b.count);
+    const lim = Number(b.lim);
+    if (!Number.isInteger(count) || count < 1 || count > 50) return bad('সংখ্যা ১–৫০ হতে হবে');
+    if (!Number.isInteger(lim) || lim < 1 || lim > 1000) return bad('প্যাকেট সংখ্যা ১–১০০০ হতে হবে');
+    const toks = new Set();
+    for (let round = 0; round < 6 && toks.size < count; round++) {
+      const cand = [];
+      while (cand.length < count - toks.size) {
+        const t = randTok();
+        if (!toks.has(t) && !cand.includes(t)) cand.push(t);
+      }
+      const q = await d.prepare('SELECT token FROM cust WHERE token IN (' + cand.map((_, i) => '?' + (i + 1)).join(',') + ')').bind(...cand).all();
+      const taken = new Set(q.results.map((x) => x.token));
+      for (const t of cand) if (!taken.has(t)) toks.add(t);
+    }
+    if (toks.size < count) return bad('টোকেন বানানো যায়নি, আবার চেষ্টা করুন', 500);
+    await d.batch([...toks].map((t) => d.prepare("INSERT INTO cust (token, lim, status, created) VALUES (?1, ?2, 'ready', ?3)").bind(t, lim, now)));
+    return json({ ok: true, count });
+  }
   if (act === 'unlock') {
     await d.prepare('DELETE FROM tfail').run();
     return json({ ok: true });
@@ -493,6 +520,35 @@ async function adminCustAction(req, env, act) {
   if (!Number.isInteger(id) || id < 1) return bad('ভুল আইডি');
   const c = await d.prepare('SELECT id FROM cust WHERE id=?1').bind(id).first();
   if (!c) return bad('ক্রেতা নেই', 404);
+  if (act === 'give') {
+    const x = await d.prepare("SELECT id, token, lim FROM cust WHERE id=?1 AND status='ready'").bind(id).first();
+    if (!x) return bad('টোকেনটি তৈরি-তালিকায় নেই', 404);
+    const type = b.type === 'credit' ? 'credit' : 'adv';
+    const name = String(b.name || '').trim().slice(0, 60);
+    const phone = String(b.phone || '').replace(/[\s-]/g, '').slice(0, 20);
+    if (phone && !/^\+?\d{10,15}$/.test(phone)) return bad('ফোন নম্বর ঠিক নয়');
+    if (type === 'credit' && !phone) return bad('বাকির ক্রেতার ফোন নম্বর দিতে হবে');
+    const price = Number(await setting(env, 'price')) || 0;
+    const st = [d.prepare("UPDATE cust SET status='active', type=?2, name=?3, phone=?4, given_at=?5 WHERE id=?1 AND status='ready'").bind(id, type, name, phone, now)];
+    if (type === 'adv' && b.paid && price > 0)
+      st.push(d.prepare("INSERT INTO pay (cust_id, ts, amount, note) SELECT ?1, ?2, ?3, 'অগ্রিম' WHERE changes()=1").bind(id, now, price * x.lim));
+    await d.batch(st);
+    return json({ ok: true, token: x.token, lim: x.lim });
+  }
+  if (act === 'back') {
+    const x = await d.prepare("SELECT id, used, status, given_at, (SELECT COUNT(*) FROM orders WHERE cust_id=?1) AS o, (SELECT COUNT(*) FROM pay WHERE cust_id=?1) AS p FROM cust WHERE id=?1").bind(id).first();
+    if (!x || !x.given_at || x.status === 'ready') return bad('এই টোকেন ফেরানো যায় না');
+    if (x.used === 0 && x.o === 0 && x.p === 0) {
+      await d.prepare("UPDATE cust SET status='ready', name='', phone='', type='adv', given_at=NULL WHERE id=?1").bind(id).run();
+      return json({ ok: true, state: 'ready' });
+    }
+    await d.prepare("UPDATE cust SET status='off' WHERE id=?1").bind(id).run();
+    return json({ ok: true, state: 'off' });
+  }
+  if (act === 'del') {
+    const r = await d.prepare("DELETE FROM cust WHERE id=?1 AND status='ready'").bind(id).run();
+    return r.meta.changes ? json({ ok: true }) : bad('শুধু তৈরি-তালিকার টোকেন মোছা যায়');
+  }
   if (act === 'pay') {
     const amount = Number(b.amount);
     if (!Number.isInteger(amount) || amount < 1 || amount > 10000000) return bad('টাকার পরিমাণ ঠিক নয়');
@@ -520,6 +576,14 @@ async function adminCustAction(req, env, act) {
   }
   return bad('অজানা কাজ', 404);
 }
+async function adminReady(env) {
+  const d = env.DB;
+  const r = await d.batch([
+    d.prepare("SELECT id, token, lim FROM cust WHERE status='ready' ORDER BY lim, id LIMIT 300"),
+    d.prepare("SELECT id, token, name, phone, type, lim, used, status, given_at FROM cust WHERE given_at IS NOT NULL AND status<>'ready' ORDER BY given_at DESC LIMIT 40"),
+  ]);
+  return json({ ok: true, ready: r[0].results, given: r[1].results });
+}
 async function adminSettings(req, env) {
   const b = await body(req);
   const d = env.DB;
@@ -527,6 +591,11 @@ async function adminSettings(req, env) {
     const p = Number(b.price);
     if (!Number.isInteger(p) || p < 0 || p > 100000) return bad('দাম ঠিক নয়');
     await d.prepare("UPDATE settings SET v=?1 WHERE k='price'").bind(String(p)).run();
+  }
+  if (b.low !== undefined) {
+    const l = Number(b.low);
+    if (!Number.isInteger(l) || l < 0 || l > 1000) return bad('সংখ্যা ঠিক নয়');
+    await d.prepare("UPDATE settings SET v=?1 WHERE k='low'").bind(String(l)).run();
   }
   if (b.wa !== undefined) {
     const w = String(b.wa).replace(/[\s+-]/g, '');
@@ -558,7 +627,7 @@ const STYLE =
   'button:disabled{background:#999}.r{background:#c33}.g{background:#555}.w{background:#25d366}' +
   '.c{background:#fff;border-radius:12px;padding:12px;margin:12px auto;max-width:460px;text-align:left}' +
   'input,select{font-size:20px;padding:9px;margin:5px 0;width:92%;box-sizing:border-box}' +
-  '.k{border-top:1px solid #ddd;padding:8px 0}.s{font-size:15px;color:#555}</style>';
+  '.k{border-top:1px solid #ddd;padding:8px 0}.s{font-size:15px;color:#555}.sm{font-size:16px;padding:8px 12px}</style>';
 
 const PUBLIC = `<!doctype html><title>ভেন্ডিং মেশিন</title>${STYLE}
 <h2>ভেন্ডিং মেশিন</h2>
@@ -608,7 +677,14 @@ const ADMIN = `<!doctype html><title>অ্যাডমিন</title>${STYLE}
 <p id=m></p>
 </div>
 <div class=c><b>সেটিংস</b><br>দাম (প্রতি প্যাকেট, টাকা)<input id=pr type=number inputmode=numeric>
-<button id=sp>সেভ</button><br>হোয়াটসঅ্যাপ নম্বর (৮৮০ সহ)<input id=wn inputmode=numeric><button id=sw>সেভ</button><br><button id=ul class=g>সব টোকেন-লক খুলুন</button></div>
+<button id=sp>সেভ</button><br>হোয়াটসঅ্যাপ নম্বর (৮৮০ সহ)<input id=wn inputmode=numeric><button id=sw>সেভ</button><br>তৈরি টোকেন কমে গেলে সতর্কতা (এই সংখ্যা বা কম হলে)<input id=lw2 type=number inputmode=numeric><button id=sl>সেভ</button><br><button id=ul class=g>সব টোকেন-লক খুলুন</button></div>
+<div class=c id=lw style="display:none;background:#fde;color:#a00;font-weight:bold"></div>
+<div class=c><b>তৈরি টোকেন (বন্ধ অবস্থায় থাকে, কপি করলে চালু হয়)</b><br>
+<input id=gc type=number inputmode=numeric placeholder="কতগুলো বানাবেন (১–৫০)"><input id=gl type=number inputmode=numeric placeholder="প্রতিটিতে কতটি প্যাকেট">
+<button class="g sm" data-q=1>১</button><button class="g sm" data-q=2>২</button><button class="g sm" data-q=5>৫</button>
+<button id=gb>বানান</button>
+<div id=rl style="margin-top:8px">...</div>
+<b>দেওয়া হয়েছে (সর্বশেষ)</b><div id=gv>...</div></div>
 <div class=c><b>নতুন ক্রেতা</b><br>
 <select id=nt><option value=adv>অগ্রিম (টাকা আগে)</option><option value=credit>বাকি (প্যাকেট আগে)</option></select>
 <input id=nn placeholder="নাম"><input id=np placeholder="ফোন (বাকিতে বাধ্যতামূলক)" inputmode=tel>
@@ -633,7 +709,8 @@ function ld(){api('/admin/api/state',null,function(j){var h='<b>স্টক</b>
  h+='<br><b>বোর্ড:</b> '+(j.ws?'সংযুক্ত (লাইভ)':j.online?'সংযুক্ত (পোলিং)':'বিচ্ছিন্ন')+(!j.ws&&j.age!==null?' (শেষ '+j.age+' সেকেন্ড আগে)':'')+'<br>';
  h+='<b>আজকের বিক্রি:</b> '+(j.today.remote+j.today.local)+' (দূর '+j.today.remote+', লোকাল '+j.today.local+')<br><br><b>শেষ ঘটনা</b><br>';
  j.log.forEach(function(x){h+=esc(fd(x.ts))+' — '+esc(K[x.kind]||x.kind)+(x.info?' ('+esc(x.info)+')':'')+'<br>'});
- $('s').innerHTML=h;$('pr').value=j.price;$('wn').value=j.wa})}
+ $('s').innerHTML=h;$('pr').value=j.price;$('wn').value=j.wa;$('lw2').value=j.low;
+ var w=$('lw');if(j.ready<=j.low){w.style.display='block';w.textContent='সতর্কতা: তৈরি টোকেন মাত্র '+j.ready+'টি আছে, আরও বানান'}else w.style.display='none'})}
 function lc(){api('/admin/api/customers',null,function(j){var h='';
  j.list.forEach(function(c){h+='<div class=k data-i="'+c.id+'" style="cursor:pointer"><b>'+esc(c.name||'(নামহীন)')+'</b> '+esc(c.phone)+(c.status=='off'?' <span class=r style="color:#c33">[বন্ধ]</span>':'')+'<br><span class=s>'+(c.type=='adv'?'অগ্রিম':'বাকি')+' | '+c.used+'/'+c.lim+(c.pend?' (+'+c.pend+' চলছে)':'')+' | '+due(c)+'</span></div>'});
  $('cl').innerHTML=h||'কেউ নেই';
@@ -643,7 +720,7 @@ function oc(id){curC=id;api('/admin/api/customer?id='+id,null,function(j){if(!j.
  +'<input id=pa type=number inputmode=numeric placeholder="টাকা জমা (টাকা)"><input id=pn placeholder="নোট (ঐচ্ছিক)"><button id=pb>টাকা জমা</button><br>'
  +'<input id=ea type=number inputmode=numeric placeholder="সীমা বাড়ান (+প্যাকেট)"><button id=eb>বাড়ান</button><br>'
  +'<input id=ta placeholder="নতুন টোকেন (ফাঁকা = এলোমেলো)" inputmode=numeric maxlength=6><button id=tb>টোকেন বদলান</button><br>'
- +'<button id=sb class="'+(c.status=='off'?'':'r')+'">'+(c.status=='off'?'চালু করুন':'বন্ধ করুন')+'</button><button id=cb class=g>বন্ধ</button>';
+ +(c.phone?'<button id=wb class=w>হোয়াটসঅ্যাপে পাঠান</button>':'')+'<button id=sb class="'+(c.status=='off'?'':'r')+'">'+(c.status=='off'?'চালু করুন':'বন্ধ করুন')+'</button><button id=cb class=g>বন্ধ</button>';
  h+='<br><b>নেওয়ার ইতিহাস</b><br>';
  j.orders.forEach(function(o){h+='<span class=s>'+esc(fd(o.ts))+' — '+(o.state=='done'?'১টি, ৳'+o.price:'ব্যর্থ')+'</span><br>'});
  h+='<b>টাকা জমা</b><br>';
@@ -653,18 +730,50 @@ function oc(id){curC=id;api('/admin/api/customer?id='+id,null,function(j){if(!j.
  $('eb').onclick=function(){act('extend',{id:id,add:Number($('ea').value)})};
  $('tb').onclick=function(){act('token',{id:id,token:$('ta').value.trim()})};
  $('sb').onclick=function(){act('status',{id:id,status:c.status=='off'?'active':'off'})};
- $('cb').onclick=function(){d.style.display='none'}})}
+ $('cb').onclick=function(){d.style.display='none'};
+ if($('wb'))$('wb').onclick=function(){wsend(c.phone,c.token,c.lim)}})}
+var NL=String.fromCharCode(10);
+function msg(t,l){return 'আপনার টোকেন: '+t+NL+'প্যাকেট সীমা: '+l+'টি'+NL+'লিংক: '+location.origin+'/'+NL+'প্যাকেট নিতে লিংক খুলে টোকেনটি দিন।'}
+function wan(p){p=String(p).split('').filter(function(c){return c>='0'&&c<='9'}).join('');if(p.indexOf('880')==0)return p;if(p.charAt(0)=='0')return '88'+p;return p}
+function wsend(p,t,l){window.open('https://wa.me/'+wan(p)+'?text='+encodeURIComponent(msg(t,l)),'_blank')}
+function cp(t,cb){if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).then(function(){cb(true)},function(){cb(false)})}else{var e=document.createElement('textarea');e.value=t;document.body.appendChild(e);e.select();var ok=false;try{ok=document.execCommand('copy')}catch(x){}document.body.removeChild(e);cb(ok)}}
+function lr(){api('/admin/api/ready',null,function(j){var h='';
+ j.ready.forEach(function(x){h+='<div class=k><b>'+esc(x.token)+'</b> — '+x.lim+' প্যাকেট <button class="g sm" data-a=copy data-i="'+x.id+'" data-t="'+esc(x.token)+'" data-l="'+x.lim+'">কপি</button><button class="g sm" data-a=del data-i="'+x.id+'">মুছুন</button><div id="gf'+x.id+'"></div></div>'});
+ $('rl').innerHTML=h||'কোনো তৈরি টোকেন নেই';
+ Array.prototype.forEach.call($('rl').querySelectorAll('button[data-a]'),function(b){b.onclick=function(){var i=Number(b.getAttribute('data-i'));
+  if(b.getAttribute('data-a')=='del'){if(confirm('টোকেনটি মুছবেন?'))act2('del',{id:i});return}
+  gform(i,b.getAttribute('data-t'),Number(b.getAttribute('data-l')))}});
+ var g='';
+ j.given.forEach(function(x){g+='<div class=k><b>'+esc(x.name||'(নামহীন)')+'</b> '+esc(x.phone)+' | টোকেন '+esc(x.token)+'<br><span class=s>'+(x.type=='adv'?'অগ্রিম':'বাকি')+' | '+x.used+'/'+x.lim+' | '+(x.status=='off'?'বন্ধ':'চালু')+' | '+esc(fd(x.given_at))+'</span><br>'
+  +(x.phone?'<button class="w sm" data-a=wa data-p="'+esc(x.phone)+'" data-t="'+esc(x.token)+'" data-l="'+x.lim+'">হোয়াটসঅ্যাপে পাঠান</button>':'')
+  +'<button class="r sm" data-a=back data-i="'+x.id+'">ফিরিয়ে নিন</button></div>'});
+ $('gv').innerHTML=g||'কেউ নেই';
+ Array.prototype.forEach.call($('gv').querySelectorAll('button[data-a]'),function(b){b.onclick=function(){
+  if(b.getAttribute('data-a')=='wa'){wsend(b.getAttribute('data-p'),b.getAttribute('data-t'),b.getAttribute('data-l'));return}
+  if(confirm('টোকেনটি ফিরিয়ে নেবেন? (ব্যবহার না হলে আবার তৈরি-তালিকায় যাবে, নইলে বন্ধ হবে)'))act2('back',{id:Number(b.getAttribute('data-i'))})}})})}
+function act2(a,d){api('/admin/api/c/'+a,d,function(j){if(!j.ok){alert(j.msg);return}lr();lc();ld()})}
+function gform(i,t,l){var f=$('gf'+i);if(f.innerHTML){f.innerHTML='';return}
+ f.innerHTML='<select id="gt'+i+'"><option value=adv>অগ্রিম (টাকা আগে)</option><option value=credit>বাকি (প্যাকেট আগে)</option></select><input id="gn'+i+'" placeholder="নাম (ঐচ্ছিক)"><input id="gp'+i+'" placeholder="ফোন (বাকিতে বাধ্যতামূলক)" inputmode=tel><label><input id="gk'+i+'" type=checkbox checked style="width:auto"> অগ্রিমে টাকা পেয়েছি</label><br><button id="go'+i+'">কপি করে চালু করুন</button>';
+ $('go'+i).onclick=function(){var d={id:i,type:$('gt'+i).value,name:$('gn'+i).value,phone:$('gp'+i).value,paid:$('gk'+i).checked};
+  if(d.type=='credit'&&!d.phone.trim()){alert('বাকির ক্রেতার ফোন নম্বর দিন');return}
+  var text=msg(t,l);
+  cp(text,function(ok){if(!ok)prompt('কপি করা যায়নি, নিচের লেখা হাতে কপি করুন',text);
+   api('/admin/api/c/give',d,function(j){if(!j.ok){alert((ok?'কপি হয়েছে কিন্তু চালু হয়নি: ':'চালু হয়নি: ')+j.msg);return}
+    alert((ok?'কপি হয়েছে। ':'')+'টোকেন '+t+' চালু হয়েছে');lr();lc();ld()})})}}
 function act(a,d){api('/admin/api/c/'+a,d,function(j){if(!j.ok){alert(j.msg);return}if(j.token)alert('টোকেন: '+j.token);lc();oc(curC)})}
 $('nc').onclick=function(){api('/admin/api/c/new',{type:$('nt').value,name:$('nn').value,phone:$('np').value,lim:Number($('nl').value),token:$('nk').value.trim(),paid:$('npd').checked},function(j){
  if(!j.ok){$('nm').textContent=j.msg;return}$('nm').textContent='তৈরি হয়েছে। টোকেন: '+j.token;$('nn').value=$('np').value=$('nl').value=$('nk').value='';lc()})};
 $('sp').onclick=function(){api('/admin/api/settings',{price:Number($('pr').value)},function(j){alert(j.ok?'সেভ হয়েছে':j.msg)})};
 $('sw').onclick=function(){api('/admin/api/settings',{wa:$('wn').value},function(j){alert(j.ok?'সেভ হয়েছে':j.msg)})};
 $('ul').onclick=function(){api('/admin/api/c/unlock',{},function(j){alert(j.ok?'লক খোলা হয়েছে':j.msg)})};
-$('rf').onclick=function(){ld();lc()};
+$('sl').onclick=function(){api('/admin/api/settings',{low:Number($('lw2').value)},function(j){alert(j.ok?'সেভ হয়েছে':j.msg);ld()})};
+Array.prototype.forEach.call(document.querySelectorAll('button[data-q]'),function(b){b.onclick=function(){$('gl').value=b.getAttribute('data-q')}});
+$('gb').onclick=function(){api('/admin/api/c/gen',{count:Number($('gc').value),lim:Number($('gl').value)},function(j){if(!j.ok){alert(j.msg);return}$('gc').value='';lr();ld()})};
+$('rf').onclick=function(){ld();lc();lr()};
 $('lo').onclick=function(){fetch('/admin/logout',{method:'POST'}).then(function(){location.reload()})};
 var bs=document.querySelectorAll('.b');Array.prototype.forEach.call(bs,function(b){b.onclick=function(){
  if(cur!==b){Array.prototype.forEach.call(bs,function(x){x.textContent=x.dataset.t});cur=b;b.textContent='নিশ্চিত? আবার চাপুন';return}
  b.disabled=true;fetch(b.dataset.u,{method:'POST'}).then(function(r){return r.json()}).then(function(j){$('m').textContent=j.msg;
  b.disabled=false;b.textContent=b.dataset.t;cur=null;setTimeout(ld,12000)}).catch(function(){$('m').textContent='সংযোগ সমস্যা';b.disabled=false;cur=null})}});
-ld();lc();setInterval(function(){if(!document.hidden&&n++<40)ld()},15000);
+ld();lc();lr();setInterval(function(){if(!document.hidden&&n++<40)ld()},15000);
 </script>`;
