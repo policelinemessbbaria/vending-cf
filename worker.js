@@ -33,8 +33,20 @@ async function init(env) {
     d.prepare('CREATE INDEX IF NOT EXISTS log_ts ON log (ts)'),
     d.prepare('CREATE TABLE IF NOT EXISTS auth_ip (ip TEXT PRIMARY KEY, fails INTEGER NOT NULL DEFAULT 0, locked INTEGER NOT NULL DEFAULT 0, ts INTEGER NOT NULL DEFAULT 0)'),
     d.prepare('CREATE TABLE IF NOT EXISTS acks (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, ok INTEGER NOT NULL)'),
+    d.prepare("CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL)"),
+    d.prepare("CREATE TABLE IF NOT EXISTS cust (id INTEGER PRIMARY KEY AUTOINCREMENT, token TEXT NOT NULL UNIQUE, name TEXT NOT NULL DEFAULT '', phone TEXT NOT NULL DEFAULT '', type TEXT NOT NULL DEFAULT 'adv', lim INTEGER NOT NULL DEFAULT 0, used INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'active', created INTEGER NOT NULL)"),
+    d.prepare("CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY, cust_id INTEGER NOT NULL, price INTEGER NOT NULL, ts INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'sent')"),
+    d.prepare('CREATE INDEX IF NOT EXISTS orders_c ON orders (cust_id, state)'),
+    d.prepare("CREATE TABLE IF NOT EXISTS pay (id INTEGER PRIMARY KEY AUTOINCREMENT, cust_id INTEGER NOT NULL, ts INTEGER NOT NULL, amount INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '')"),
+    d.prepare('CREATE INDEX IF NOT EXISTS pay_c ON pay (cust_id)'),
+    d.prepare('CREATE TABLE IF NOT EXISTS tfail (ip TEXT PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, until INTEGER NOT NULL DEFAULT 0, ts INTEGER NOT NULL DEFAULT 0)'),
+    d.prepare("INSERT OR IGNORE INTO settings (k, v) VALUES ('price', '0')"),
+    d.prepare("INSERT OR IGNORE INTO settings (k, v) VALUES ('wa', '8801614962727')"),
     d.prepare('INSERT OR IGNORE INTO state (id) VALUES (1)'),
   ]);
+  try {
+    await d.prepare('ALTER TABLE log ADD COLUMN info TEXT').run();
+  } catch (e) {}
   ready = true;
 }
 
@@ -185,7 +197,8 @@ async function route(req, env) {
 
   if (m === 'GET' && p === '/') return html(PUBLIC);
   if (m === 'GET' && p === '/api/status') return json(await publicStatus(env));
-  if (m === 'POST' && p === '/api/push') return push(env);
+  if (m === 'POST' && p === '/api/token') return apiToken(req, env);
+  if (m === 'POST' && p === '/api/push') return pushTok(req, env);
 
   if (p === '/d/poll' || p === '/d/log' || p === '/d/ws' || p === '/d/ack') {
     if (!env.DEVICE_KEY || !(await same(req.headers.get('X-Key'), env.DEVICE_KEY))) return text('DENY', 403);
@@ -206,6 +219,10 @@ async function route(req, env) {
     if (p === '/admin/logout' && m === 'POST')
       return json({ ok: true }, 200, { 'Set-Cookie': 'vs=; Path=/admin; Max-Age=0; HttpOnly; Secure; SameSite=Strict' });
     if (p === '/admin/api/state' && m === 'GET') return adminState(env);
+    if (p === '/admin/api/customers' && m === 'GET') return adminCustomers(env);
+    if (p === '/admin/api/customer' && m === 'GET') return adminCustomer(env, Number(url.searchParams.get('id')));
+    if (m === 'POST' && p.startsWith('/admin/api/c/')) return adminCustAction(req, env, p.slice(13));
+    if (p === '/admin/api/settings' && m === 'POST') return adminSettings(req, env);
     if (p === '/admin/api/refill' && m === 'POST') return adminCmd(env, 'RF', 'refill', 'রিফিল অনুরোধ পাঠানো হয়েছে। ১০ সেকেন্ড পর রিফ্রেশ করে স্টক দেখুন।');
     if (p === '/admin/api/reboot' && m === 'POST') return adminCmd(env, 'RB', 'reboot', 'রিবুট পাঠানো হয়েছে। বোর্ড ফিরতে ~১ মিনিট লাগতে পারে।');
   }
@@ -219,26 +236,96 @@ async function getState(env) {
 function cooldown(env) {
   return Number(env.COOLDOWN_MS) > 0 ? Number(env.COOLDOWN_MS) : 5000;
 }
+async function setting(env, k) {
+  const r = await env.DB.prepare('SELECT v FROM settings WHERE k=?1').bind(k).first();
+  return r ? r.v : '';
+}
 async function publicStatus(env) {
   const s = await getState(env);
   const now = Date.now();
   const online = (s.seen > 0 && now - s.seen < ONLINE_MS) || (await hubAlive(env));
   const soldout = s.stock.length > 0 && !s.stock.includes('1');
-  return { online, soldout };
+  return { online, soldout, wa: await setting(env, 'wa') };
 }
-async function push(env) {
+
+// ---------- tokens ----------
+const PEND_MS = 300000;
+const LOCKS = [60, 120, 300];
+function human(sec) {
+  if (sec >= 3600) return Math.ceil(sec / 3600) + ' ঘণ্টা';
+  if (sec >= 60) return Math.ceil(sec / 60) + ' মিনিট';
+  return sec + ' সেকেন্ড';
+}
+function clientIp(req) {
+  return (req.headers.get('CF-Connecting-IP') || 'unknown').slice(0, 64);
+}
+async function body(req) {
+  try {
+    return (await req.json()) || {};
+  } catch (e) {
+    return {};
+  }
+}
+async function tokenGate(req, env, tok) {
+  const d = env.DB;
+  const ip = clientIp(req);
+  const now = Date.now();
+  const t = await d.prepare('SELECT n, until FROM tfail WHERE ip=?1').bind(ip).first();
+  if (t && t.until > now) {
+    const w = Math.ceil((t.until - now) / 1000);
+    return { err: json({ ok: false, msg: 'অনেকবার ভুল টোকেন। ' + human(w) + ' পরে চেষ্টা করুন।', wait: w }, 429) };
+  }
+  const c = await d.prepare("SELECT id, name, phone, type, lim, used FROM cust WHERE token=?1 AND status='active'").bind(tok).first();
+  if (!c) {
+    const n = (t ? t.n : 0) + 1;
+    const secs = n <= 3 ? LOCKS[n - 1] : 43200;
+    await d.batch([
+      d.prepare('INSERT INTO tfail (ip, n, until, ts) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(ip) DO UPDATE SET n=?2, until=?3, ts=?4').bind(ip, n, now + secs * 1000, now),
+      d.prepare('DELETE FROM tfail WHERE ts<?1').bind(now - 30 * 86400000),
+    ]);
+    return { err: json({ ok: false, msg: 'ভুল টোকেন। ' + human(secs) + ' পরে আবার চেষ্টা করুন।', wait: secs }, 401) };
+  }
+  if (t) await d.prepare('DELETE FROM tfail WHERE ip=?1').bind(ip).run();
+  return { c };
+}
+async function pendingOf(env, cid, now) {
+  const r = await env.DB.prepare("SELECT COUNT(*) AS n FROM orders WHERE cust_id=?1 AND state='sent' AND ts>?2").bind(cid, now - PEND_MS).first();
+  return r.n;
+}
+async function apiToken(req, env) {
+  const b = await body(req);
+  const tok = String(b.token || '').trim();
+  if (!/^\d{6}$/.test(tok)) return json({ ok: false, msg: '৬ সংখ্যার টোকেন দিন' }, 400);
+  const g = await tokenGate(req, env, tok);
+  if (g.err) return g.err;
+  const left = g.c.lim - g.c.used - (await pendingOf(env, g.c.id, Date.now()));
+  return json({ ok: true, name: g.c.name, left: Math.max(0, left), price: Number(await setting(env, 'price')) });
+}
+async function pushTok(req, env) {
+  const b = await body(req);
+  const tok = String(b.token || '').trim();
+  if (!/^\d{6}$/.test(tok)) return json({ ok: false, msg: 'টোকেন ছাড়া প্যাকেট নেওয়া যায় না। ৬ সংখ্যার টোকেন দিন।' }, 400);
+  const g = await tokenGate(req, env, tok);
+  if (g.err) return g.err;
+  const c = g.c;
   const now = Date.now();
   const cd = cooldown(env);
   const d = env.DB;
+  let left = c.lim - c.used - (await pendingOf(env, c.id, now));
+  if (left <= 0) return json({ ok: false, msg: 'আপনার প্যাকেটের সীমা শেষ।', left: 0 }, 403);
   const alive = await hubAlive(env);
+  const price = Number(await setting(env, 'price')) || 0;
   const r = await d.batch([
-    d.prepare("UPDATE state SET last_push=?1 WHERE id=1 AND last_push<=?2 AND seen>=?3 AND instr(stock,'1')>0").bind(now, now - cd, alive ? 0 : now - ONLINE_MS),
+    d.prepare(
+      "UPDATE state SET last_push=?1 WHERE id=1 AND last_push<=?2 AND seen>=?3 AND instr(stock,'1')>0 AND (SELECT lim-used FROM cust WHERE id=?4) > (SELECT COUNT(*) FROM orders WHERE cust_id=?4 AND state='sent' AND ts>?5)"
+    ).bind(now, now - cd, alive ? 0 : now - ONLINE_MS, c.id, now - PEND_MS),
     d.prepare("INSERT INTO cmds (type, at) SELECT 'GO', ?1 WHERE changes()=1").bind(now),
+    d.prepare("INSERT INTO orders (id, cust_id, price, ts) SELECT (SELECT id FROM cmds WHERE type='GO' AND at=?1 ORDER BY id DESC LIMIT 1), ?2, ?3, ?1 WHERE changes()=1").bind(now, c.id, price),
   ]);
   if (r[0].meta.changes === 1) {
     const oid = r[1].meta.last_row_id;
     if (await hubSend(env, 'GO:' + oid)) await d.prepare('DELETE FROM cmds WHERE id=?1').bind(oid).run();
-    return json({ ok: true, msg: 'প্যাকেট আসছে! কয়েক সেকেন্ড অপেক্ষা করুন।', wait: Math.ceil(cd / 1000) });
+    return json({ ok: true, msg: 'প্যাকেট আসছে! কয়েক সেকেন্ড অপেক্ষা করুন।', wait: Math.ceil(cd / 1000), left: left - 1 });
   }
   const s = await getState(env);
   if (!alive && !(s.seen > 0 && now - s.seen < ONLINE_MS)) return json({ ok: false, msg: 'মেশিন এখন সংযুক্ত নেই। একটু পরে চেষ্টা করুন।' }, 503);
@@ -271,7 +358,9 @@ async function recordAck(env, id, ok) {
   const d = env.DB;
   await d.batch([
     d.prepare('INSERT OR IGNORE INTO acks (id, ts, ok) VALUES (?1, ?2, ?3)').bind(id, now, ok ? 1 : 0),
-    d.prepare('INSERT INTO log (ts, kind) SELECT ?1, ?2 WHERE changes()=1').bind(now, ok ? 'remote' : 'fail'),
+    d.prepare("INSERT INTO log (ts, kind, info) SELECT ?1, ?2, COALESCE((SELECT c.name FROM orders o JOIN cust c ON c.id=o.cust_id WHERE o.id=?3), '') WHERE changes()=1").bind(now, ok ? 'remote' : 'fail', id),
+    d.prepare("UPDATE orders SET state=?2 WHERE id=?1 AND state='sent' AND changes()=1").bind(id, ok ? 'done' : 'fail'),
+    d.prepare("UPDATE cust SET used=used+1 WHERE ?2=1 AND changes()=1 AND id=(SELECT cust_id FROM orders WHERE id=?1)").bind(id, ok ? 1 : 0),
     d.prepare('DELETE FROM acks WHERE ts<?1').bind(now - 90 * 86400000),
   ]);
   return text('OK');
@@ -316,7 +405,7 @@ async function adminState(env) {
   const r = await d.batch([
     d.prepare('SELECT stock, seen FROM state WHERE id=1'),
     d.prepare("SELECT kind, COUNT(*) AS c FROM log WHERE ts>=?1 AND kind IN ('remote','local') GROUP BY kind").bind(day0),
-    d.prepare('SELECT ts, kind FROM log ORDER BY id DESC LIMIT 12'),
+    d.prepare('SELECT ts, kind, info FROM log ORDER BY id DESC LIMIT 12'),
     d.prepare('DELETE FROM log WHERE ts<?1').bind(now - 90 * 86400000),
   ]);
   const s = r[0].results[0];
@@ -328,11 +417,125 @@ async function adminState(env) {
     stock: s.stock,
     online: ws || (s.seen > 0 && now - s.seen < ONLINE_MS),
     ws,
+    price: Number(await setting(env, 'price')),
+    wa: await setting(env, 'wa'),
     age: s.seen ? Math.round((now - s.seen) / 1000) : null,
     today,
     log: r[2].results,
   });
 }
+// ---------- admin: customers ----------
+const CUST_SQL =
+  "SELECT c.id, c.token, c.name, c.phone, c.type, c.lim, c.used, c.status, c.created, " +
+  "(SELECT COALESCE(SUM(price),0) FROM orders WHERE cust_id=c.id AND state='done') AS cost, " +
+  "(SELECT COALESCE(SUM(amount),0) FROM pay WHERE cust_id=c.id) AS paid, " +
+  "(SELECT COUNT(*) FROM orders WHERE cust_id=c.id AND state='sent' AND ts>?1) AS pend FROM cust c ";
+async function adminCustomers(env) {
+  const r = await env.DB.prepare(CUST_SQL + 'ORDER BY c.id DESC LIMIT 300').bind(Date.now() - PEND_MS).all();
+  return json({ ok: true, list: r.results });
+}
+async function adminCustomer(env, id) {
+  if (!Number.isInteger(id)) return json({ ok: false, msg: 'ভুল আইডি' }, 400);
+  const d = env.DB;
+  const r = await d.batch([
+    d.prepare(CUST_SQL + 'WHERE c.id=?2').bind(Date.now() - PEND_MS, id),
+    d.prepare("SELECT ts, price, state FROM orders WHERE cust_id=?1 AND state IN ('done','fail') ORDER BY ts DESC LIMIT 100").bind(id),
+    d.prepare('SELECT ts, amount, note FROM pay WHERE cust_id=?1 ORDER BY ts DESC LIMIT 100').bind(id),
+  ]);
+  if (!r[0].results.length) return json({ ok: false, msg: 'ক্রেতা নেই' }, 404);
+  return json({ ok: true, c: r[0].results[0], orders: r[1].results, pays: r[2].results });
+}
+function randTok() {
+  const a = new Uint32Array(1);
+  crypto.getRandomValues(a);
+  return String(a[0] % 1000000).padStart(6, '0');
+}
+async function newToken(env, want) {
+  if (want) return /^\d{6}$/.test(want) ? want : null;
+  for (let i = 0; i < 20; i++) {
+    const t = randTok();
+    const e = await env.DB.prepare('SELECT 1 AS x FROM cust WHERE token=?1').bind(t).first();
+    if (!e) return t;
+  }
+  return null;
+}
+const bad = (msg, s = 400) => json({ ok: false, msg }, s);
+async function adminCustAction(req, env, act) {
+  const b = await body(req);
+  const d = env.DB;
+  const now = Date.now();
+  const id = Number(b.id);
+  if (act === 'new') {
+    const type = b.type === 'credit' ? 'credit' : 'adv';
+    const name = String(b.name || '').trim().slice(0, 60);
+    const phone = String(b.phone || '').replace(/[\s-]/g, '').slice(0, 20);
+    const lim = Number(b.lim);
+    if (!Number.isInteger(lim) || lim < 1 || lim > 1000) return bad('প্যাকেট সংখ্যা ১–১০০০ হতে হবে');
+    if (phone && !/^\+?\d{10,15}$/.test(phone)) return bad('ফোন নম্বর ঠিক নয়');
+    if (type === 'credit' && !phone) return bad('বাকির ক্রেতার ফোন নম্বর দিতে হবে');
+    const tok = await newToken(env, String(b.token || '').trim());
+    if (!tok) return bad('টোকেন ৬ সংখ্যার হতে হবে');
+    const dup = await d.prepare('SELECT 1 AS x FROM cust WHERE token=?1').bind(tok).first();
+    if (dup) return bad('এই টোকেন আগে থেকেই আছে');
+    const price = Number(await setting(env, 'price')) || 0;
+    const st = [
+      d.prepare('INSERT INTO cust (token, name, phone, type, lim, created) VALUES (?1, ?2, ?3, ?4, ?5, ?6)').bind(tok, name, phone, type, lim, now),
+    ];
+    if (type === 'adv' && b.paid && price > 0)
+      st.push(d.prepare("INSERT INTO pay (cust_id, ts, amount, note) SELECT id, ?2, ?3, 'অগ্রিম' FROM cust WHERE token=?1").bind(tok, now, price * lim));
+    await d.batch(st);
+    return json({ ok: true, token: tok });
+  }
+  if (act === 'unlock') {
+    await d.prepare('DELETE FROM tfail').run();
+    return json({ ok: true });
+  }
+  if (!Number.isInteger(id) || id < 1) return bad('ভুল আইডি');
+  const c = await d.prepare('SELECT id FROM cust WHERE id=?1').bind(id).first();
+  if (!c) return bad('ক্রেতা নেই', 404);
+  if (act === 'pay') {
+    const amount = Number(b.amount);
+    if (!Number.isInteger(amount) || amount < 1 || amount > 10000000) return bad('টাকার পরিমাণ ঠিক নয়');
+    await d.prepare('INSERT INTO pay (cust_id, ts, amount, note) VALUES (?1, ?2, ?3, ?4)').bind(id, now, amount, String(b.note || '').slice(0, 60)).run();
+    return json({ ok: true });
+  }
+  if (act === 'extend') {
+    const add = Number(b.add);
+    if (!Number.isInteger(add) || add < 1 || add > 1000) return bad('সংখ্যা ১–১০০০ হতে হবে');
+    await d.prepare('UPDATE cust SET lim=lim+?2 WHERE id=?1').bind(id, add).run();
+    return json({ ok: true });
+  }
+  if (act === 'token') {
+    const tok = await newToken(env, String(b.token || '').trim());
+    if (!tok) return bad('টোকেন ৬ সংখ্যার হতে হবে');
+    const dup = await d.prepare('SELECT 1 AS x FROM cust WHERE token=?1 AND id<>?2').bind(tok, id).first();
+    if (dup) return bad('এই টোকেন আগে থেকেই আছে');
+    await d.prepare('UPDATE cust SET token=?2 WHERE id=?1').bind(id, tok).run();
+    return json({ ok: true, token: tok });
+  }
+  if (act === 'status') {
+    const st = b.status === 'off' ? 'off' : 'active';
+    await d.prepare('UPDATE cust SET status=?2 WHERE id=?1').bind(id, st).run();
+    return json({ ok: true });
+  }
+  return bad('অজানা কাজ', 404);
+}
+async function adminSettings(req, env) {
+  const b = await body(req);
+  const d = env.DB;
+  if (b.price !== undefined) {
+    const p = Number(b.price);
+    if (!Number.isInteger(p) || p < 0 || p > 100000) return bad('দাম ঠিক নয়');
+    await d.prepare("UPDATE settings SET v=?1 WHERE k='price'").bind(String(p)).run();
+  }
+  if (b.wa !== undefined) {
+    const w = String(b.wa).replace(/[\s+-]/g, '');
+    if (!/^\d{10,15}$/.test(w)) return bad('হোয়াটসঅ্যাপ নম্বর ঠিক নয় (৮৮০ সহ)');
+    await d.prepare("UPDATE settings SET v=?1 WHERE k='wa'").bind(w).run();
+  }
+  return json({ ok: true });
+}
+
 async function adminCmd(env, type, kind, msg) {
   const now = Date.now();
   const d = env.DB;
@@ -350,22 +553,43 @@ async function adminCmd(env, type, kind, msg) {
 // ---------- pages ----------
 const STYLE =
   '<meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><style>' +
-  'body{font-family:sans-serif;text-align:center;margin:0;padding:16px;font-size:20px;background:#f6f7f9;color:#111}' +
-  'button{font-size:26px;padding:18px 28px;border:0;border-radius:14px;background:#0a7;color:#fff;margin:8px}' +
-  'button:disabled{background:#999}.r{background:#c33}.c{background:#fff;border-radius:12px;padding:12px;margin:12px auto;max-width:420px;text-align:left}' +
-  'input{font-size:22px;padding:10px;width:80%;margin:8px}</style>';
+  'body{font-family:sans-serif;text-align:center;margin:0;padding:14px;font-size:19px;background:#f6f7f9;color:#111}' +
+  'button{font-size:22px;padding:14px 22px;border:0;border-radius:12px;background:#0a7;color:#fff;margin:6px}' +
+  'button:disabled{background:#999}.r{background:#c33}.g{background:#555}.w{background:#25d366}' +
+  '.c{background:#fff;border-radius:12px;padding:12px;margin:12px auto;max-width:460px;text-align:left}' +
+  'input,select{font-size:20px;padding:9px;margin:5px 0;width:92%;box-sizing:border-box}' +
+  '.k{border-top:1px solid #ddd;padding:8px 0}.s{font-size:15px;color:#555}</style>';
 
-const PUBLIC =
-  '<!doctype html><title>ভেন্ডিং মেশিন</title>' + STYLE +
-  '<h2>ভেন্ডিং মেশিন</h2><button id=b>প্যাকেট দাও</button><p id=m></p><script>' +
-  'var L="প্যাকেট দাও",b=document.getElementById("b"),m=document.getElementById("m");' +
-  'fetch("/api/status").then(function(r){return r.json()}).then(function(j){' +
-  'if(!j.online)m.textContent="মেশিন এখন সংযুক্ত নেই";else if(j.soldout)m.textContent="প্যাকেট শেষ"}).catch(function(){});' +
-  'function cd(n){b.disabled=true;var t=n;var i=setInterval(function(){t--;if(t<=0){clearInterval(i);b.disabled=false;b.textContent=L}else b.textContent=L+" ("+t+")"},1000)}' +
-  'b.onclick=function(){b.disabled=true;m.textContent="পাঠানো হচ্ছে...";' +
-  'fetch("/api/push",{method:"POST"}).then(function(r){return r.json()}).then(function(j){m.textContent=j.msg;' +
-  'if(j.wait)cd(j.wait);else b.disabled=false}).catch(function(){m.textContent="সংযোগ সমস্যা, আবার চেষ্টা করুন";b.disabled=false})};' +
-  '</script>';
+const PUBLIC = `<!doctype html><title>ভেন্ডিং মেশিন</title>${STYLE}
+<h2>ভেন্ডিং মেশিন</h2>
+<div class=c id=a style="text-align:center">
+<p>প্যাকেট নিতে আপনার ৬ সংখ্যার টোকেন দিন</p>
+<input id=t inputmode=numeric maxlength=6 placeholder="টোকেন" style="text-align:center;letter-spacing:6px;width:60%">
+<br><button id=go>দেখুন</button>
+</div>
+<div class=c id=b style="text-align:center;display:none">
+<p id=who></p><p id=left style="font-size:24px"></p>
+<button id=get>প্যাকেট নিন (১টি)</button>
+</div>
+<p id=m></p>
+<p><a id=wa class=w style="display:inline-block;padding:12px 18px;border-radius:12px;color:#fff;text-decoration:none;background:#25d366" href="#">হোয়াটসঅ্যাপে টোকেন চান</a></p>
+<p class=s id=ms></p>
+<script>
+var T='',L='প্যাকেট নিন (১টি)',m=document.getElementById('m');
+function $(i){return document.getElementById(i)}
+function post(u,d,cb){fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)}).then(function(r){return r.json()}).then(cb).catch(function(){m.textContent='সংযোগ সমস্যা, আবার চেষ্টা করুন';$('go').disabled=false;$('get').disabled=false})}
+fetch('/api/status').then(function(r){return r.json()}).then(function(j){
+ if(!j.online)$('ms').textContent='মেশিন এখন সংযুক্ত নেই';else if(j.soldout)$('ms').textContent='প্যাকেট শেষ';
+ $('wa').href='https://wa.me/'+j.wa+'?text='+encodeURIComponent('আসসালামু আলাইকুম, আমি ভেন্ডিং মেশিন থেকে প্যাকেট নিতে চাই। আমাকে একটি টোকেন দিন।')}).catch(function(){});
+function cd(n,b,lab){b.disabled=true;var t=n;b.textContent=lab+' ('+t+')';var i=setInterval(function(){t--;if(t<=0){clearInterval(i);b.disabled=false;b.textContent=lab}else b.textContent=lab+' ('+t+')'},1000)}
+function show(j){$('a').style.display='none';$('b').style.display='block';$('who').textContent=j.name?('স্বাগতম, '+j.name):'স্বাগতম';$('left').textContent='আপনার বাকি প্যাকেট: '+j.left+(j.price?' (প্রতিটি '+j.price+' টাকা)':'');$('get').style.display=j.left>0?'inline-block':'none'}
+$('go').onclick=function(){T=$('t').value.trim();m.textContent='';$('go').disabled=true;
+ post('/api/token',{token:T},function(j){$('go').disabled=false;if(j.ok)show(j);else{m.textContent=j.msg;if(j.wait)cd(Math.min(j.wait,60),$('go'),'দেখুন')}})};
+$('get').onclick=function(){$('get').disabled=true;m.textContent='পাঠানো হচ্ছে...';
+ post('/api/push',{token:T},function(j){m.textContent=j.msg;if(j.left!==undefined)$('left').textContent='আপনার বাকি প্যাকেট: '+j.left;
+  if(j.left===0)$('get').style.display='none';
+  if(j.wait)cd(Math.min(j.wait,60),$('get'),L);else $('get').disabled=false})};
+</script>`;
 
 const LOGIN = () =>
   '<!doctype html><title>অ্যাডমিন</title>' + STYLE +
@@ -375,24 +599,72 @@ const LOGIN = () =>
   '.then(function(r){return r.json()}).then(function(j){if(j.ok)location.reload();else m.textContent=j.msg})' +
   '.catch(function(){m.textContent="সংযোগ সমস্যা"})};</script>';
 
-const ADMIN =
-  '<!doctype html><title>অ্যাডমিন</title>' + STYLE +
-  '<h2>অ্যাডমিন</h2><div class=c id=s>লোড হচ্ছে...</div><div id=bt>' +
-  '<button class="b" data-u="/admin/api/refill" data-t="রিফিল (সব)">রিফিল (সব)</button>' +
-  '<button class="b r" data-u="/admin/api/reboot" data-t="রিবুট">রিবুট</button></div><p id=m></p>' +
-  '<button id=rf style="font-size:18px;padding:10px 16px;background:#555">রিফ্রেশ</button> ' +
-  '<button id=lo style="font-size:18px;padding:10px 16px;background:#555">লগআউট</button><script>' +
-  'var K={remote:"দূর",local:"লোকাল",refill:"রিফিল",reboot:"রিবুট",fail:"ব্যর্থ"};var cur=null,n=0;' +
-  'function ld(){fetch("/admin/api/state").then(function(r){if(r.status==401){location.reload();return}return r.json()}).then(function(j){' +
-  'if(!j)return;var h="<b>স্টক</b><br>";for(var i=0;i<j.stock.length;i+=2)h+="মোটর "+(i/2+1)+": সামনে "+(j.stock[i]=="1"?"আছে":"নেই")+", পেছনে "+(j.stock[i+1]=="1"?"আছে":"নেই")+"<br>";' +
-  'if(!j.stock)h+="এখনো তথ্য আসেনি<br>";' +
-  'h+="<br><b>বোর্ড:</b> "+(j.ws?"সংযুক্ত (লাইভ)":j.online?"সংযুক্ত (পোলিং)":"বিচ্ছিন্ন")+(!j.ws&&j.age!==null?" (শেষ "+j.age+" সেকেন্ড আগে)":"")+"<br>";' +
-  'h+="<b>আজকের বিক্রি:</b> "+(j.today.remote+j.today.local)+" (দূর "+j.today.remote+", লোকাল "+j.today.local+")<br><br><b>শেষ ঘটনা</b><br>";' +
-  'j.log.forEach(function(x){h+=new Date(x.ts).toLocaleString("bn-BD")+" — "+(K[x.kind]||x.kind)+"<br>"});s.innerHTML=h}).catch(function(){s.textContent="লোড হয়নি"})}' +
-  'ld();setInterval(function(){if(!document.hidden&&n++<40)ld()},15000);rf.onclick=ld;' +
-  'lo.onclick=function(){fetch("/admin/logout",{method:"POST"}).then(function(){location.reload()})};' +
-  'var bs=document.querySelectorAll(".b");bs.forEach(function(b){b.onclick=function(){' +
-  'if(cur!==b){bs.forEach(function(x){x.textContent=x.dataset.t});cur=b;b.textContent="নিশ্চিত? আবার চাপুন";return}' +
-  'b.disabled=true;fetch(b.dataset.u,{method:"POST"}).then(function(r){return r.json()}).then(function(j){m.textContent=j.msg;' +
-  'b.disabled=false;b.textContent=b.dataset.t;cur=null;setTimeout(ld,12000)}).catch(function(){m.textContent="সংযোগ সমস্যা";b.disabled=false;cur=null})}});' +
-  '</script>';
+const ADMIN = `<!doctype html><title>অ্যাডমিন</title>${STYLE}
+<h2>অ্যাডমিন</h2>
+<div class=c id=s>লোড হচ্ছে...</div>
+<div style="text-align:center">
+<button class="b" data-u="/admin/api/refill" data-t="রিফিল (সব)">রিফিল (সব)</button>
+<button class="b r" data-u="/admin/api/reboot" data-t="রিবুট">রিবুট</button>
+<p id=m></p>
+</div>
+<div class=c><b>সেটিংস</b><br>দাম (প্রতি প্যাকেট, টাকা)<input id=pr type=number inputmode=numeric>
+<button id=sp>সেভ</button><br>হোয়াটসঅ্যাপ নম্বর (৮৮০ সহ)<input id=wn inputmode=numeric><button id=sw>সেভ</button><br><button id=ul class=g>সব টোকেন-লক খুলুন</button></div>
+<div class=c><b>নতুন ক্রেতা</b><br>
+<select id=nt><option value=adv>অগ্রিম (টাকা আগে)</option><option value=credit>বাকি (প্যাকেট আগে)</option></select>
+<input id=nn placeholder="নাম"><input id=np placeholder="ফোন (বাকিতে বাধ্যতামূলক)" inputmode=tel>
+<input id=nl type=number inputmode=numeric placeholder="সর্বোচ্চ প্যাকেট">
+<input id=nk placeholder="টোকেন (ফাঁকা = এলোমেলো ৬ সংখ্যা)" inputmode=numeric maxlength=6>
+<label><input id=npd type=checkbox checked style="width:auto"> অগ্রিমে টাকা পেয়েছি (দাম x প্যাকেট জমা হবে)</label><br>
+<button id=nc>সেভ</button><p id=nm></p></div>
+<div class=c><b>ক্রেতা</b><div id=cl>...</div></div>
+<div class=c id=dt style="display:none"></div>
+<div style="text-align:center"><button id=rf class=g>রিফ্রেশ</button><button id=lo class=g>লগআউট</button></div>
+<script>
+var K={remote:'দূর',local:'লোকাল',refill:'রিফিল',reboot:'রিবুট',fail:'ব্যর্থ'},cur=null,n=0,curC=0;
+function $(i){return document.getElementById(i)}
+function esc(x){return String(x==null?'':x).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+function fd(t){return new Date(t).toLocaleString('bn-BD')}
+function api(u,d,cb){var o=d===null?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)};
+ fetch(u,o).then(function(r){if(r.status==401&&u.indexOf('login')<0){location.reload();return}return r.json()}).then(function(j){if(j)cb(j)}).catch(function(){alert('সংযোগ সমস্যা')})}
+function due(c){var x=c.cost-c.paid;return x>0?'পাওনা ৳'+x:(x<0?'অগ্রিম জমা ৳'+(-x):'হিসাব সমান')}
+function ld(){api('/admin/api/state',null,function(j){var h='<b>স্টক</b><br>';
+ for(var i=0;i<j.stock.length;i+=2)h+='মোটর '+(i/2+1)+': সামনে '+(j.stock[i]=='1'?'আছে':'নেই')+', পেছনে '+(j.stock[i+1]=='1'?'আছে':'নেই')+'<br>';
+ if(!j.stock)h+='এখনো তথ্য আসেনি<br>';
+ h+='<br><b>বোর্ড:</b> '+(j.ws?'সংযুক্ত (লাইভ)':j.online?'সংযুক্ত (পোলিং)':'বিচ্ছিন্ন')+(!j.ws&&j.age!==null?' (শেষ '+j.age+' সেকেন্ড আগে)':'')+'<br>';
+ h+='<b>আজকের বিক্রি:</b> '+(j.today.remote+j.today.local)+' (দূর '+j.today.remote+', লোকাল '+j.today.local+')<br><br><b>শেষ ঘটনা</b><br>';
+ j.log.forEach(function(x){h+=esc(fd(x.ts))+' — '+esc(K[x.kind]||x.kind)+(x.info?' ('+esc(x.info)+')':'')+'<br>'});
+ $('s').innerHTML=h;$('pr').value=j.price;$('wn').value=j.wa})}
+function lc(){api('/admin/api/customers',null,function(j){var h='';
+ j.list.forEach(function(c){h+='<div class=k data-i="'+c.id+'" style="cursor:pointer"><b>'+esc(c.name||'(নামহীন)')+'</b> '+esc(c.phone)+(c.status=='off'?' <span class=r style="color:#c33">[বন্ধ]</span>':'')+'<br><span class=s>'+(c.type=='adv'?'অগ্রিম':'বাকি')+' | '+c.used+'/'+c.lim+(c.pend?' (+'+c.pend+' চলছে)':'')+' | '+due(c)+'</span></div>'});
+ $('cl').innerHTML=h||'কেউ নেই';
+ Array.prototype.forEach.call($('cl').querySelectorAll('.k'),function(e){e.onclick=function(){oc(Number(e.getAttribute('data-i')))}})})}
+function oc(id){curC=id;api('/admin/api/customer?id='+id,null,function(j){if(!j.ok){alert(j.msg);return}var c=j.c;
+ var h='<b>'+esc(c.name||'(নামহীন)')+'</b> '+esc(c.phone)+'<br>টোকেন: <b>'+esc(c.token)+'</b> | '+(c.type=='adv'?'অগ্রিম':'বাকি')+' | '+(c.status=='off'?'বন্ধ':'চালু')+'<br>নিয়েছেন '+c.used+' / সীমা '+c.lim+' | '+due(c)+'<br>'
+ +'<input id=pa type=number inputmode=numeric placeholder="টাকা জমা (টাকা)"><input id=pn placeholder="নোট (ঐচ্ছিক)"><button id=pb>টাকা জমা</button><br>'
+ +'<input id=ea type=number inputmode=numeric placeholder="সীমা বাড়ান (+প্যাকেট)"><button id=eb>বাড়ান</button><br>'
+ +'<input id=ta placeholder="নতুন টোকেন (ফাঁকা = এলোমেলো)" inputmode=numeric maxlength=6><button id=tb>টোকেন বদলান</button><br>'
+ +'<button id=sb class="'+(c.status=='off'?'':'r')+'">'+(c.status=='off'?'চালু করুন':'বন্ধ করুন')+'</button><button id=cb class=g>বন্ধ</button>';
+ h+='<br><b>নেওয়ার ইতিহাস</b><br>';
+ j.orders.forEach(function(o){h+='<span class=s>'+esc(fd(o.ts))+' — '+(o.state=='done'?'১টি, ৳'+o.price:'ব্যর্থ')+'</span><br>'});
+ h+='<b>টাকা জমা</b><br>';
+ j.pays.forEach(function(p){h+='<span class=s>'+esc(fd(p.ts))+' — ৳'+p.amount+(p.note?' ('+esc(p.note)+')':'')+'</span><br>'});
+ var d=$('dt');d.innerHTML=h;d.style.display='block';d.scrollIntoView();
+ $('pb').onclick=function(){act('pay',{id:id,amount:Number($('pa').value),note:$('pn').value})};
+ $('eb').onclick=function(){act('extend',{id:id,add:Number($('ea').value)})};
+ $('tb').onclick=function(){act('token',{id:id,token:$('ta').value.trim()})};
+ $('sb').onclick=function(){act('status',{id:id,status:c.status=='off'?'active':'off'})};
+ $('cb').onclick=function(){d.style.display='none'}})}
+function act(a,d){api('/admin/api/c/'+a,d,function(j){if(!j.ok){alert(j.msg);return}if(j.token)alert('টোকেন: '+j.token);lc();oc(curC)})}
+$('nc').onclick=function(){api('/admin/api/c/new',{type:$('nt').value,name:$('nn').value,phone:$('np').value,lim:Number($('nl').value),token:$('nk').value.trim(),paid:$('npd').checked},function(j){
+ if(!j.ok){$('nm').textContent=j.msg;return}$('nm').textContent='তৈরি হয়েছে। টোকেন: '+j.token;$('nn').value=$('np').value=$('nl').value=$('nk').value='';lc()})};
+$('sp').onclick=function(){api('/admin/api/settings',{price:Number($('pr').value)},function(j){alert(j.ok?'সেভ হয়েছে':j.msg)})};
+$('sw').onclick=function(){api('/admin/api/settings',{wa:$('wn').value},function(j){alert(j.ok?'সেভ হয়েছে':j.msg)})};
+$('ul').onclick=function(){api('/admin/api/c/unlock',{},function(j){alert(j.ok?'লক খোলা হয়েছে':j.msg)})};
+$('rf').onclick=function(){ld();lc()};
+$('lo').onclick=function(){fetch('/admin/logout',{method:'POST'}).then(function(){location.reload()})};
+var bs=document.querySelectorAll('.b');Array.prototype.forEach.call(bs,function(b){b.onclick=function(){
+ if(cur!==b){Array.prototype.forEach.call(bs,function(x){x.textContent=x.dataset.t});cur=b;b.textContent='নিশ্চিত? আবার চাপুন';return}
+ b.disabled=true;fetch(b.dataset.u,{method:'POST'}).then(function(r){return r.json()}).then(function(j){$('m').textContent=j.msg;
+ b.disabled=false;b.textContent=b.dataset.t;cur=null;setTimeout(ld,12000)}).catch(function(){$('m').textContent='সংযোগ সমস্যা';b.disabled=false;cur=null})}});
+ld();lc();setInterval(function(){if(!document.hidden&&n++<40)ld()},15000);
+</script>`;
