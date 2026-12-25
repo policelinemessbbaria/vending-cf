@@ -93,32 +93,51 @@ def run(g):
   except OSError as e:
    print('cn',e)
  cn()
- st=[g['last'],0,g.get('fails',0)]
- def plog():
-  G('/d/log').close()
- lg=[plog]
+ st=[g['last'],g.get('fails',0)]
+ q=[]
+ pend=['']
+ lastid=['']
+ snd=[None]
+ def hp(m):
+  p={'l':'/d/log'}.get(m)
+  if p is None:
+   p='/d/ack?id=%s&r=%d'%(m[2:],1 if m[0]=='a' else 0)
+  G(p).close()
+ snd[0]=hp
  def fl():
   c=g['last']
   if c!=st[0]:
-   if st[1]>0:
-    st[1]-=1
-   else:
-    lg[0]()
-    print('log')
    st[0]=c
+   if pend[0]:
+    q.append('a:'+pend[0])
+    pend[0]=''
+   else:
+    q.append('l')
   f=g.get('fails',0)
-  if f!=st[2]:
-   if st[1]>0:
-    st[1]-=1
-   st[2]=f
+  if f!=st[1]:
+   st[1]=f
+   if pend[0]:
+    q.append('f:'+pend[0])
+    pend[0]=''
+  while q:
+   snd[0](q[0])
+   print('sent',q[0])
+   q.pop(0)
  def cmd(t):
-  if t=='GO':
-   print('GO')
+  if t[:2]=='GO':
+   i=t[3:]
+   if i and i==lastid[0]:
+    print('dup GO')
+    return
+   print('GO',i)
    while g['busy']:
     time.sleep_ms(200)
    fl()
+   if pend[0]:
+    q.append('f:'+pend[0])
+   lastid[0]=i
+   pend[0]=i
    g['req']=1
-   st[1]+=1
   elif t=='RF':
    print('RF')
    while g['busy']:
@@ -135,9 +154,10 @@ def run(g):
   try:
    s=wo(h)
    print('ws up')
-   lg[0]=lambda:ws_send(s,'l')
+   snd[0]=lambda m:ws_send(s,m)
    sent=''
    hb=time.ticks_ms()
+   rx=hb
    while True:
     cur=''.join(g['st'])
     if cur!=sent:
@@ -149,14 +169,17 @@ def run(g):
      hb=time.ticks_ms()
     t=ws_recv(s)
     if t:
+     rx=time.ticks_ms()
      cmd(t)
     elif t is None:
      time.sleep_ms(30)
+    if time.ticks_diff(time.ticks_ms(),rx)>40000:
+     raise OSError('stale')
     if not w.isconnected():
      raise OSError('wifi')
   except Exception as e:
    print('ws',e)
-  lg[0]=plog
+  snd[0]=hp
   try:
    s[0].close()
   except Exception:
