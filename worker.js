@@ -992,15 +992,15 @@ const ADMIN = `<!doctype html><title>অ্যাডমিন</title>${STYLE}${S
 #hd .t{display:flex;justify-content:space-between;align-items:center;gap:8px}
 #bs{font-size:15px;padding:4px 10px;border-radius:12px;background:#ddd}
 #bs.on{background:#bfe9cf}#bs.po{background:#ffe9a8}#bs.off{background:#f5c2c2}
-#tb{display:flex;gap:4px;margin-top:8px}
-#tb button,#vt button{flex:1;font-size:16px;padding:9px 2px;margin:0;background:#e3e5e8;color:#222;border-radius:8px}
-#tb button.on,#vt button.on{background:#0a7;color:#fff}
+#tabs{display:flex;gap:4px;margin-top:8px}
+#tabs button,#vt button{flex:1;font-size:16px;padding:9px 2px;margin:0;background:#e3e5e8;color:#222;border-radius:8px}
+#tabs button.on,#vt button.on{background:#0a7;color:#fff}
 #vt{display:flex;gap:4px;margin:6px 0}
 .pg{display:none}.pg.on{display:block}
 .pv{max-width:150px;max-height:90px;display:none;margin:4px 0;border-radius:8px}
 </style>
 <div id=hd><div class=t><b>অ্যাডমিন</b><span id=bs>...</span><button id=rf class="g sm" style="margin:0">রিফ্রেশ</button></div>
-<div id=tb><button data-p=home>হোম</button><button data-p=tok>টোকেন</button><button data-p=cus>ক্রেতা</button><button data-p=set>সেটিংস</button></div></div>
+<div id=tabs><button data-p=home>হোম</button><button data-p=tok>টোকেন</button><button data-p=cus>ক্রেতা</button><button data-p=set>সেটিংস</button></div></div>
 
 <div class=pg id=p_home>
 <div class=c id=s>লোড হচ্ছে...</div>
@@ -1089,9 +1089,9 @@ $('qs').oninput=function(){clearTimeout(QT);QT=setTimeout(function(){lc()},350)}
 Array.prototype.forEach.call(document.querySelectorAll('#vt button'),function(b){b.onclick=function(){$('qs').value='';setv(b.getAttribute('data-v'))}});
 function tab(p){if(['home','tok','cus','set'].indexOf(p)<0)p='home';
  Array.prototype.forEach.call(document.querySelectorAll('.pg'),function(e){e.className='pg'+(e.id=='p_'+p?' on':'')});
- Array.prototype.forEach.call(document.querySelectorAll('#tb button'),function(b){b.className=b.getAttribute('data-p')==p?'on':''});
+ Array.prototype.forEach.call(document.querySelectorAll('#tabs button'),function(b){b.className=b.getAttribute('data-p')==p?'on':''});
  try{history.replaceState(null,'','#'+p)}catch(e){location.hash=p}window.scrollTo(0,0)}
-Array.prototype.forEach.call(document.querySelectorAll('#tb button'),function(b){b.onclick=function(){tab(b.getAttribute('data-p'))}});
+Array.prototype.forEach.call(document.querySelectorAll('#tabs button'),function(b){b.onclick=function(){tab(b.getAttribute('data-p'))}});
 function pv(i,p){var v=$(i).value.trim(),m=$(p);if(!v){m.style.display='none';return}m.onload=function(){m.style.display='block'};m.onerror=function(){m.style.display='none'};m.src=v}
 $('lg').oninput=function(){pv('lg','lgp')};$('im').oninput=function(){pv('im','imp')};
 function oc(id){curC=id;api('/admin/api/customer?id='+id,null,function(j){if(!j.ok){note(j.msg,'error');return}var c=j.c;
