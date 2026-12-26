@@ -224,7 +224,7 @@ async function route(req, env) {
   await init(env);
 
   if (m === 'GET' && p === '/') return html(PUBLIC);
-  if (m === 'GET' && p === '/api/status') return json(await publicStatus(env));
+  if (m === 'GET' && p === '/api/status') return json({ ...(await publicStatus(env)), wait: await lockWait(env, req) });
   if (m === 'POST' && p === '/api/token') return apiToken(req, env);
   if (m === 'POST' && p === '/api/push') return pushTok(req, env);
 
@@ -284,12 +284,17 @@ async function setting(env, k) {
   const r = await env.DB.prepare('SELECT v FROM settings WHERE k=?1').bind(k).first();
   return r ? r.v : '';
 }
-async function publicStatus(env) {
+// নিচের বারের তথ্য: মেশিন চালু কিনা, বিক্রি খোলা কিনা, কয়টি প্যাকেট (বোর্ড না জানালে null)
+async function machineState(env) {
   const s = await getState(env);
-  const now = Date.now();
-  const online = (s.seen > 0 && now - s.seen < ONLINE_MS) || (await hubAlive(env));
-  const soldout = s.stock.length > 0 && !s.stock.includes('1');
-  return { online, soldout, wa: await setting(env, 'wa'), open: (await setting(env, 'sales')) !== '0', shop: await setting(env, 'shop'), logo: await setting(env, 'logo'), img: await setting(env, 'img'), notice: (await setting(env, 'noticeon')) === '1' ? cleanHtml(await setting(env, 'notice')) : '' };
+  const online = (s.seen > 0 && Date.now() - s.seen < ONLINE_MS) || (await hubAlive(env));
+  const count = s.stock.length > 0 ? s.stock.split('1').length - 1 : null;
+  return { online, open: (await setting(env, 'sales')) !== '0', count };
+}
+async function publicStatus(env) {
+  const st = await machineState(env);
+  const soldout = st.count === 0;
+  return { ...st, soldout, wa: await setting(env, 'wa'), shop: await setting(env, 'shop'), logo: await setting(env, 'logo'), img: await setting(env, 'img'), notice: (await setting(env, 'noticeon')) === '1' ? cleanHtml(await setting(env, 'notice')) : '' };
 }
 
 
@@ -421,6 +426,11 @@ async function body(req) {
     return {};
   }
 }
+// এই IP-র টোকেন-লক আর কত সেকেন্ড (n=0 মানে শুধু যাচাইয়ের ক্ষণিক দাবি, লক নয়)
+async function lockWait(env, req) {
+  const t = await env.DB.prepare('SELECT until FROM tfail WHERE ip=?1 AND n>0').bind(clientIp(req)).first();
+  return t ? Math.max(0, Math.ceil((t.until - Date.now()) / 1000)) : 0;
+}
 async function tokenGate(req, env, tok) {
   const d = env.DB;
   const ip = clientIp(req);
@@ -480,6 +490,7 @@ async function apiToken(req, env) {
     cost: r[0].results[0].cost,
     paid: r[1].results[0].paid,
     hist: r[2].results.map((o) => ({ ts: o.ts, s: o.state })),
+    bar: await machineState(env),
   });
 }
 async function pushTok(req, env) {
@@ -922,7 +933,7 @@ async function adminRestore(req, env) {
   const A = (x) => (Array.isArray(x) ? x : null);
   const settings = A(b.settings), cust = A(b.cust), orders = A(b.orders), pay = A(b.pay), log = A(b.log);
   if (!settings || !cust || !orders || !pay || !log) return bad('ব্যাকআপে কিছু অংশ নেই');
-  const okSet = settings.every((x) => x && isS(x.k, 40) && isS(x.v, 2000) && !RUNTIME_KEYS.includes(x.k));
+  const okSet = settings.every((x) => x && isS(x.k, 40) && isS(x.v, x.k === 'notice' ? 12000 : 2000) && !RUNTIME_KEYS.includes(x.k));
   const ids = new Set();
   const toks = new Set();
   let okC = true;
@@ -1078,22 +1089,21 @@ function toast(t){if(window.Swal)Swal.fire({toast:true,position:'top',text:Strin
 function ask(t,yes){if(window.Swal)Swal.fire({text:String(t),icon:'question',showCancelButton:true,confirmButtonText:'হ্যাঁ',cancelButtonText:'না'}).then(function(r){if(r.isConfirmed)yes()});else if(window.__cf(t))yes()}
 window.__al=window.alert.bind(window);window.__cf=window.confirm.bind(window);window.alert=function(t){note(t)};
 `;
-const PUBLIC = `<!doctype html><html lang="bn"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>বাদামের প্যাকেট</title>
+const PUBLIC = `<!doctype html><html lang="bn"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>টোকেন</title>
 <link href="https://fonts.googleapis.com/css2?family=Hind+Siliguri:wght@400;500;600;700&family=Noto+Serif+Bengali:wght@500;700&display=swap" rel="stylesheet">
 <style>
 *{box-sizing:border-box}
 body{margin:0;background:#2a1b14;color:#f6ebd9;font-family:'Hind Siliguri',sans-serif;font-size:18px}
-.w{max-width:460px;margin:0 auto;padding:26px 22px 44px;display:flex;flex-direction:column;gap:18px}
+.w{max-width:460px;margin:0 auto;padding:26px 22px calc(112px + env(safe-area-inset-bottom));display:flex;flex-direction:column;gap:18px}
 .hd{font-family:'Noto Serif Bengali',serif}
 #top{display:flex;flex-direction:column;align-items:center;gap:8px;text-align:center}
-#lg{width:64px;height:64px;border-radius:50%;background:#3d2a1e;border:1px solid #e8b54d;display:flex;align-items:center;justify-content:center;overflow:hidden;font-size:28px;color:#e8b54d}
+#lg{display:none;width:64px;height:64px;border-radius:50%;background:#3d2a1e;border:1px solid #e8b54d;align-items:center;justify-content:center;overflow:hidden;font-size:28px;color:#e8b54d}
 #lg img{width:100%;height:100%;object-fit:cover}
 #sn{font-size:28px;font-weight:700;line-height:1.2}
-#sub{font-size:15px;color:#d9c3a1;letter-spacing:1px}
 #nt{display:none;border-top:1px solid #e8b54d;border-bottom:1px solid #e8b54d;padding:10px 4px;font-size:16px;line-height:1.5;text-align:center}
 #nt a{color:#e8b54d}
 #nt img{max-width:100%;height:auto}
-#pi{display:none;width:100%;max-height:200px;object-fit:cover;border-radius:14px}
+#pi{display:none;max-width:100%;height:auto;margin:0 auto}
 .lab{font-size:19px;font-weight:500;color:#e8b54d;margin-bottom:10px}
 .cells{display:flex;gap:8px;justify-content:center}
 .cell{width:46px;height:58px;border:2px solid #e8b54d;border-radius:8px;background:#3d2a1e;color:#f6ebd9;font-family:inherit;font-size:28px;font-weight:600;text-align:center;padding:0}
@@ -1103,17 +1113,24 @@ body{margin:0;background:#2a1b14;color:#f6ebd9;font-family:'Hind Siliguri',sans-
 .btn{width:100%;height:64px;border:0;border-radius:12px;background:#e8b54d;color:#2a1b14;font-family:inherit;font-size:24px;font-weight:700}
 .btn:disabled{background:#a28a52}
 .lk{background:none;border:0;color:#e8b54d;font-family:inherit;font-size:16px;min-height:44px;text-decoration:underline;padding:0 6px}
-.bar{display:flex;justify-content:space-between;align-items:center;font-size:16px;gap:8px}
-.bar a{color:#e8b54d;min-height:44px;display:flex;align-items:center}
-.chip{border:1px solid #9bd37a;color:#b9e69c;border-radius:999px;padding:3px 12px;font-size:15px;white-space:nowrap}
-.chip.bad{border-color:#f0a08a;color:#ffc4b3}
+html{scroll-padding-bottom:96px}
+#bar{position:fixed;left:0;right:0;bottom:0;margin:0 auto;max-width:460px;z-index:20;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;padding:8px 8px calc(8px + env(safe-area-inset-bottom));background:#3d2a1e;border-top:1px solid #e8b54d}
+#bar.hide{display:none}
+.bc{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;min-height:64px;text-align:center;font-size:14px;line-height:1.3;white-space:nowrap}
+.dot{width:14px;height:14px;border-radius:50%;background:#8d7b6a;margin-bottom:4px}
+.dot.on{background:#4cd964}
+.dot.off{background:#ff5a4d}
+#cnt{font-size:28px;line-height:1.15;color:#e8b54d}
+#wa{background:#d8f3d0;color:#14401f;border-radius:12px;text-decoration:none;font-weight:700;font-size:15px}
+#wa:active{background:#bfe8b4}
+#wa i{font-size:26px;color:#128c3e}
 .card{background:#3d2a1e;border:1px solid #5a4030;border-radius:14px;padding:14px 18px}
 .card h3{margin:0 0 4px;font-size:17px;font-weight:500;color:#e8b54d;font-family:'Noto Serif Bengali',serif}
 .r2{display:flex;justify-content:space-between;gap:8px;padding:8px 0;border-top:1px solid #5a4030;font-size:16px}
 .r2:first-of-type{border-top:0}
 #m{margin:0;text-align:center;min-height:0}
-</style>${SWAL}</head><body><div class="w">
-<div id="top"><div id="lg">ব</div><div id="sn" class="hd">বাদামের প্যাকেট</div><div id="sub"></div></div>
+</style><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.7.2/css/fontawesome.min.css"><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.7.2/css/brands.min.css">${SWAL}</head><body><div class="w">
+<div id="top"><div id="lg"></div><div id="sn" class="hd"></div></div>
 <div id="nt"></div>
 <img id="pi" alt="">
 <div id="a">
@@ -1142,8 +1159,12 @@ body{margin:0;background:#2a1b14;color:#f6ebd9;font-family:'Hind Siliguri',sans-
 <div style="text-align:center"><button id="out" class="lk">অন্য টোকেন দিন</button></div>
 </div>
 <p id="m"></p>
-<div class="bar"><a id="wa" href="#">হোয়াটসঅ্যাপে টোকেন চান</a><span id="ms" class="chip" style="display:none"></span></div>
 </div>
+<nav id="bar" aria-label="মেশিনের তথ্য">
+<div class="bc"><span id="dot" class="dot"></span><span id="mst">…</span></div>
+<div class="bc"><b id="cnt" class="hd">—</b><span id="cnl">প্যাকেট</span></div>
+<a class="bc" id="wa" href="#"><i class="fa-brands fa-whatsapp" aria-hidden="true"></i><span>টোকেন নিন</span></a>
+</nav>
 <script>
 ${SWJS}
 function $(i){return document.getElementById(i)}
@@ -1165,31 +1186,32 @@ function ss(v){try{if(v)localStorage.setItem('vt',v);else localStorage.removeIte
 (function(){var v=sv();if(v){setT(v);$('rm').checked=true;$('fg').style.display='inline-block'}})();
 $('fg').onclick=function(){ss('');setT('');$('rm').checked=false;$('fg').style.display='none';toast('মুছে ফেলা হয়েছে')};
 function post(u,d,cb){fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)}).then(function(r){return r.json()}).then(cb).catch(function(){note('সংযোগ সমস্যা, আবার চেষ্টা করুন','error');$('go').disabled=false;$('get').disabled=false})}
+var BS={online:false,open:true,count:null};
+function rB(j){BS={online:!!j.online,open:!!j.open,count:typeof j.count=='number'?j.count:null};var off=!BS.open||!BS.online,n=off?null:BS.count;
+ $('dot').className='dot '+(off?'off':'on');$('mst').textContent=!BS.open?'বিক্রি বন্ধ':!BS.online?'মেশিন বন্ধ':'মেশিন চালু';
+ $('cnt').textContent=n===null?'—':bn(n)+'টি';$('cnl').textContent=n===null?'প্যাকেট':n>0?'প্যাকেট আছে':'প্যাকেট শেষ'}
+// লেখার সময় (কিবোর্ড খোলা) বার লুকানো, যাতে কোনো বোতাম না ঢাকে
+document.addEventListener('focusin',function(e){if(cells.indexOf(e.target)>=0)$('bar').className='hide'});
+document.addEventListener('focusout',function(){setTimeout(function(){if(cells.indexOf(document.activeElement)<0)$('bar').className=''},300)});
 function setImg(url,ok){var im=new Image();im.onload=function(){ok(im)};im.alt='';im.src=url}
 fetch('/api/status').then(function(r){return r.json()}).then(function(j){
- var nm=j.shop||'বাদামের প্যাকেট';$('sn').textContent=nm;document.title=nm;
- if(j.shop)$('sub').textContent='বাদামের প্যাকেট';
- $('lg').textContent=nm.charAt(0);
- if(j.logo)setImg(j.logo,function(im){$('lg').textContent='';$('lg').appendChild(im)});
+ if(j.shop){$('sn').textContent=j.shop;document.title=j.shop}
+ if(j.logo)setImg(j.logo,function(im){$('lg').appendChild(im);$('lg').style.display='flex'});
  if(j.img){var p=$('pi');p.onload=function(){p.style.display='block'};p.src=j.img}
  if(j.notice){$('nt').innerHTML=j.notice;$('nt').style.display='block'}
- var ms=$('ms');ms.style.display='inline-block';
- if(!j.open){ms.textContent='● বিক্রি বন্ধ';ms.className='chip bad'}
- else if(!j.online){ms.textContent='● মেশিন বন্ধ';ms.className='chip bad'}
- else if(j.soldout){ms.textContent='● প্যাকেট শেষ';ms.className='chip bad'}
- else{ms.textContent='● মেশিন চালু';ms.className='chip'}
+ if(j.wait)cd(j.wait,$('go'),'দেখুন');
+ rB(j);
  $('wa').href='https://wa.me/'+j.wa+'?text='+encodeURIComponent('আসসালামু আলাইকুম, আমি ভেন্ডিং মেশিন থেকে প্যাকেট নিতে চাই। আমাকে একটি টোকেন দিন।')}).catch(function(){});
 function p2(x){return (x<10?'0':'')+x}
 function fmt(s){s=Math.max(0,Math.ceil(s));var h=Math.floor(s/3600),mm=Math.floor((s%3600)/60);return bn((h>0?h+':':'')+p2(mm)+':'+p2(s%60))}
 var CI={};
-function cd(n,b,lab,key){var end=Date.now()+n*1000;if(key){try{localStorage.setItem(key,String(end))}catch(e){}}b.disabled=true;if(CI[b.id])clearInterval(CI[b.id]);
- function tick(){var r=(end-Date.now())/1000;if(r<=0){clearInterval(CI[b.id]);b.disabled=false;b.textContent=lab;if(key){try{localStorage.removeItem(key)}catch(e){}}}else b.textContent=lab+' ('+fmt(r)+')'}
+function cd(n,b,lab){var end=Date.now()+n*1000;b.disabled=true;if(CI[b.id])clearInterval(CI[b.id]);
+ function tick(){var r=(end-Date.now())/1000;if(r<=0){clearInterval(CI[b.id]);b.disabled=false;b.textContent=lab}else b.textContent=lab+' ('+fmt(r)+')'}
  tick();CI[b.id]=setInterval(tick,500)}
-(function(){try{var e=Number(localStorage.getItem('vl')||0);if(e>Date.now())cd((e-Date.now())/1000,$('go'),'দেখুন','vl');else localStorage.removeItem('vl')}catch(x){}})();
 var MN=['জানুয়ারি','ফেব্রুয়ারি','মার্চ','এপ্রিল','মে','জুন','জুলাই','আগস্ট','সেপ্টেম্বর','অক্টোবর','নভেম্বর','ডিসেম্বর'];
 function dt(ts){try{var p={};new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Dhaka',day:'numeric',month:'numeric',hour:'numeric',minute:'numeric',hour12:false}).formatToParts(new Date(ts)).forEach(function(x){p[x.type]=x.value});var h=Number(p.hour)%24;var per=h<5?'রাত':h<12?'সকাল':h<15?'দুপুর':h<18?'বিকাল':h<20?'সন্ধ্যা':'রাত';return bn(Number(p.day))+' '+MN[Number(p.month)-1]+', '+per+' '+bn(h%12||12)+':'+bn(p2(Number(p.minute)))}catch(e){return bn(new Date(ts).toLocaleString())}}
 function esc(x){return String(x).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
-function show(j){$('a').style.display='none';$('b').style.display='flex';
+function show(j){if(j.bar)rB(j.bar);$('a').style.display='none';$('b').style.display='flex';
  $('who').textContent=j.name?('স্বাগতম, '+j.name):'স্বাগতম';
  $('left').textContent=bn(j.left)+'টি';
  $('inf').innerHTML=(j.price?'প্রতিটি ৳'+bn(j.price)+'<br>':'')+'মোট সীমা '+bn(j.lim)+'টি';
@@ -1201,8 +1223,8 @@ function show(j){$('a').style.display='none';$('b').style.display='flex';
  $('hh').innerHTML=x||'<div class="r2"><span>এখনো নেননি</span></div>'}
 $('out').onclick=function(){$('b').style.display='none';$('a').style.display='block';T='';m.textContent=''};
 $('go').onclick=function(){T=getT();m.textContent='';if(T.length!=6){note('পুরো ৬ অঙ্কের টোকেন দিন','info');return}$('go').disabled=true;
- post('/api/token',{token:T},function(j){$('go').disabled=false;if(j.ok){if($('rm').checked){ss(T);$('fg').style.display='inline-block'}else ss('');show(j)}else{note(j.msg,j.closed?'info':'error');if(j.wait)cd(j.wait,$('go'),'দেখুন','vl')}})};
-function again(){post('/api/token',{token:T},function(j){if(j.ok)show(j)})}
+ post('/api/token',{token:T},function(j){$('go').disabled=false;if(j.closed)rB({online:BS.online,open:false,count:BS.count});if(j.ok){if($('rm').checked){ss(T);$('fg').style.display='inline-block'}else ss('');show(j)}else{note(j.msg,j.closed?'info':'error');if(j.wait)cd(j.wait,$('go'),'দেখুন')}})};
+function again(){post('/api/token',{token:T},function(j){if(j.closed)rB({online:BS.online,open:false,count:BS.count});if(j.ok)show(j)})}
 $('get').onclick=function(){$('get').disabled=true;m.textContent='পাঠানো হচ্ছে...';
  post('/api/push',{token:T},function(j){m.textContent='';if(j.ok){toast(j.msg);clearTimeout(RT);RT=setTimeout(again,9000)}else note(j.msg,j.wait&&j.ok===false&&j.msg.indexOf('অপেক্ষা')>=0?'info':'error');if(j.left!==undefined)$('left').textContent=bn(j.left)+'টি';
   if(j.left===0)$('get').style.display='none';
@@ -1412,5 +1434,5 @@ var bs=document.querySelectorAll('.b');Array.prototype.forEach.call(bs,function(
  if(cur!==b){Array.prototype.forEach.call(bs,function(x){x.textContent=x.dataset.t});cur=b;b.textContent='নিশ্চিত? আবার চাপুন';return}
  b.disabled=true;fetch(b.dataset.u,{method:'POST'}).then(function(r){return r.json()}).then(function(j){$('m').textContent=j.msg;
  b.disabled=false;b.textContent=b.dataset.t;cur=null;setTimeout(ld,12000)}).catch(function(){$('m').textContent='সংযোগ সমস্যা';b.disabled=false;cur=null})}});
-setv('dues');lr();tab(location.hash.slice(1));ld();setInterval(function(){if(!document.hidden&&n++<40)ld()},15000);
+setv('dues');lr();tab(location.hash.slice(1));ld();setInterval(function(){if(!document.hidden)ld()},15000);document.addEventListener('visibilitychange',function(){if(!document.hidden)ld()});
 </script>`;
