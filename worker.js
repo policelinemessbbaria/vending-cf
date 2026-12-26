@@ -45,6 +45,13 @@ async function init(env) {
     d.prepare("INSERT OR IGNORE INTO settings (k, v) VALUES ('low', '5')"),
     d.prepare("INSERT OR IGNORE INTO settings (k, v) VALUES ('sales', '1')"),
     d.prepare("INSERT OR IGNORE INTO settings (k, v) VALUES ('tg', '0')"),
+    d.prepare("INSERT OR IGNORE INTO settings (k, v) VALUES ('tl', '0')"),
+    d.prepare("INSERT OR IGNORE INTO settings (k, v) VALUES ('to', '0')"),
+    d.prepare("INSERT OR IGNORE INTO settings (k, v) VALUES ('alive', '0')"),
+    d.prepare("INSERT OR IGNORE INTO settings (k, v) VALUES ('slow', '1')"),
+    d.prepare("INSERT OR IGNORE INTO settings (k, v) VALUES ('shop', '')"),
+    d.prepare("INSERT OR IGNORE INTO settings (k, v) VALUES ('logo', '')"),
+    d.prepare("INSERT OR IGNORE INTO settings (k, v) VALUES ('img', '')"),
     d.prepare('INSERT OR IGNORE INTO state (id) VALUES (1)'),
   ]);
   try {
@@ -188,6 +195,11 @@ function sameOrigin(req, url) {
 }
 
 export default {
+  async scheduled(event, env, ctx) {
+    try {
+      await cronCheck(env);
+    } catch (e) {}
+  },
   async fetch(req, env) {
     try {
       return await route(req, env);
@@ -228,8 +240,10 @@ async function route(req, env) {
     if (p === '/admin/logout' && m === 'POST')
       return json({ ok: true }, 200, { 'Set-Cookie': 'vs=; Path=/admin; Max-Age=0; HttpOnly; Secure; SameSite=Strict' });
     if (p === '/admin/api/state' && m === 'GET') return adminState(env);
-    if (p === '/admin/api/customers' && m === 'GET') return adminCustomers(env);
+    if (p === '/admin/api/customers' && m === 'GET') return adminCustomers(env, url);
     if (p === '/admin/api/ready' && m === 'GET') return adminReady(env);
+    if (p === '/admin/api/backup' && m === 'GET') return adminBackup(env);
+    if (p === '/admin/api/restore' && m === 'POST') return adminRestore(req, env);
     if (p === '/admin/api/export' && m === 'GET') return adminExport(env, url.searchParams.get('what'));
     if (p === '/admin/api/customer' && m === 'GET') return adminCustomer(env, Number(url.searchParams.get('id')));
     if (m === 'POST' && p.startsWith('/admin/api/c/')) return adminCustAction(req, env, p.slice(13));
@@ -267,16 +281,19 @@ async function publicStatus(env) {
   const now = Date.now();
   const online = (s.seen > 0 && now - s.seen < ONLINE_MS) || (await hubAlive(env));
   const soldout = s.stock.length > 0 && !s.stock.includes('1');
-  return { online, soldout, wa: await setting(env, 'wa'), open: (await setting(env, 'sales')) !== '0' };
+  return { online, soldout, wa: await setting(env, 'wa'), open: (await setting(env, 'sales')) !== '0', shop: await setting(env, 'shop'), logo: await setting(env, 'logo'), img: await setting(env, 'img') };
 }
 
 // ---------- tokens ----------
 const PEND_MS = 300000;
 const LOCKS = [60, 120, 300];
+const GUARD = 2000;
 function human(sec) {
-  if (sec >= 3600) return Math.ceil(sec / 3600) + ' ঘণ্টা';
-  if (sec >= 60) return Math.ceil(sec / 60) + ' মিনিট';
-  return sec + ' সেকেন্ড';
+  sec = Math.max(0, Math.ceil(sec));
+  const p = (x) => (x < 10 ? '0' : '') + x;
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  return h > 0 ? h + ':' + p(m) + ':' + p(sec % 60) : p(m) + ':' + p(sec % 60);
 }
 function clientIp(req) {
   return (req.headers.get('CF-Connecting-IP') || 'unknown').slice(0, 64);
@@ -292,22 +309,29 @@ async function tokenGate(req, env, tok) {
   const d = env.DB;
   const ip = clientIp(req);
   const now = Date.now();
-  const t = await d.prepare('SELECT n, until FROM tfail WHERE ip=?1').bind(ip).first();
-  if (t && t.until > now) {
-    const w = Math.ceil((t.until - now) / 1000);
-    return { err: json({ ok: false, msg: 'অনেকবার ভুল টোকেন। ' + human(w) + ' পরে চেষ্টা করুন।', wait: w }, 429) };
+  // এক সময়ে একটি যাচাই: দাবি (claim) পরমাণবিক, তাই একসাথে অনেক অনুরোধ এলেও একটিই যাচাই হয়
+  const cl = await d
+    .prepare('INSERT INTO tfail (ip, n, until, ts) VALUES (?1, 0, ?2, ?3) ON CONFLICT(ip) DO UPDATE SET until=?2, ts=?3 WHERE until<=?3')
+    .bind(ip, now + GUARD, now)
+    .run();
+  if (cl.meta.changes !== 1) {
+    const t0 = await d.prepare('SELECT until FROM tfail WHERE ip=?1').bind(ip).first();
+    const w = Math.max(1, Math.ceil(((t0 ? t0.until : now + GUARD) - now) / 1000));
+    if (w > GUARD / 1000) return { err: json({ ok: false, msg: 'অনেকবার ভুল টোকেন। ' + human(w) + ' পরে চেষ্টা করুন।', wait: w }, 429) };
+    return { err: json({ ok: false, msg: 'একটু অপেক্ষা করুন (' + human(w) + ')।', wait: w }, 429) };
   }
   const c = await d.prepare("SELECT id, name, phone, type, lim, used FROM cust WHERE token=?1 AND status='active'").bind(tok).first();
   if (!c) {
+    const t = await d.prepare('SELECT n FROM tfail WHERE ip=?1').bind(ip).first();
     const n = (t ? t.n : 0) + 1;
     const secs = n <= 3 ? LOCKS[n - 1] : 43200;
     await d.batch([
-      d.prepare('INSERT INTO tfail (ip, n, until, ts) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(ip) DO UPDATE SET n=?2, until=?3, ts=?4').bind(ip, n, now + secs * 1000, now),
+      d.prepare('UPDATE tfail SET n=?2, until=?3, ts=?4 WHERE ip=?1').bind(ip, n, now + secs * 1000, now),
       d.prepare('DELETE FROM tfail WHERE ts<?1').bind(now - 30 * 86400000),
     ]);
     return { err: json({ ok: false, msg: 'ভুল টোকেন। ' + human(secs) + ' পরে আবার চেষ্টা করুন।', wait: secs }, 401) };
   }
-  if (t) await d.prepare('DELETE FROM tfail WHERE ip=?1').bind(ip).run();
+  await d.prepare('DELETE FROM tfail WHERE ip=?1').bind(ip).run();
   return { c };
 }
 async function pendingOf(env, cid, now) {
@@ -393,19 +417,43 @@ async function tgSend(env, msg) {
     return false;
   }
 }
+async function tgOnce(env, key, msg) {
+  const d = env.DB;
+  const r = await d.prepare("UPDATE settings SET v='1' WHERE k=?1 AND v<>'1'").bind(key).run();
+  if (r.meta.changes !== 1) return;
+  const ok = await tgSend(env, msg);
+  if (!ok && env.TG_TOKEN && env.TG_CHAT) await d.prepare("UPDATE settings SET v='0' WHERE k=?1").bind(key).run();
+}
 async function tgWatch(env, stock) {
   try {
     const d = env.DB;
-    if (!stock.includes('1')) {
-      const r = await d.prepare("UPDATE settings SET v='1' WHERE k='tg' AND v<>'1'").run();
-      if (r.meta.changes === 1) {
-        const ok = await tgSend(env, 'ভেন্ডিং মেশিনের সব প্যাকেট শেষ। রিফিল করুন।');
-        if (!ok && env.TG_TOKEN && env.TG_CHAT) await d.prepare("UPDATE settings SET v='0' WHERE k='tg'").run();
-      }
+    const ones = (stock.match(/1/g) || []).length;
+    const slow = Number(await setting(env, 'slow')) || 0;
+    if (ones === 0) {
+      await d.prepare("UPDATE settings SET v='1' WHERE k='tl'").run();
+      await tgOnce(env, 'tg', 'ভেন্ডিং মেশিনের সব প্যাকেট শেষ। রিফিল করুন।');
     } else {
       await d.prepare("UPDATE settings SET v='0' WHERE k='tg' AND v<>'0'").run();
+      if (slow > 0 && ones <= slow) await tgOnce(env, 'tl', 'ভেন্ডিং মেশিনের প্যাকেট কমে এসেছে: মাত্র ' + ones + 'টি স্লটে প্যাকেট আছে।');
+      else await d.prepare("UPDATE settings SET v='0' WHERE k='tl' AND v<>'0'").run();
     }
   } catch (e) {}
+}
+const OFFLINE_ALERT_MS = 600000;
+async function cronCheck(env) {
+  await init(env);
+  const d = env.DB;
+  const now = Date.now();
+  const s = await getState(env);
+  const online = (s.seen > 0 && now - s.seen < ONLINE_MS) || (await hubAlive(env));
+  const alive = Number(await setting(env, 'alive')) || 0;
+  if (online) {
+    await d.prepare("UPDATE settings SET v=?1 WHERE k='alive'").bind(String(now)).run();
+    const r = await d.prepare("UPDATE settings SET v='0' WHERE k='to' AND v='1'").run();
+    if (r.meta.changes === 1) await tgSend(env, 'ভেন্ডিং মেশিন আবার যুক্ত হয়েছে' + (alive ? ' (প্রায় ' + Math.round((now - alive) / 60000) + ' মিনিট বিচ্ছিন্ন ছিল)।' : '।'));
+  } else if (alive > 0 && now - alive >= OFFLINE_ALERT_MS) {
+    await tgOnce(env, 'to', 'ভেন্ডিং মেশিন প্রায় ' + Math.round((now - alive) / 60000) + ' মিনিট ধরে বিচ্ছিন্ন। পাওয়ার/ইন্টারনেট দেখুন।');
+  }
 }
 async function recordAck(env, id, ok) {
   if (!Number.isInteger(id) || id < 1) return text('BAD', 400);
@@ -432,8 +480,16 @@ async function login(req, env, url) {
   const now = Date.now();
   const d = env.DB;
   const ip = (req.headers.get('CF-Connecting-IP') || 'unknown').slice(0, 64);
-  const a = (await d.prepare('SELECT fails, locked FROM auth_ip WHERE ip=?1').bind(ip).first()) || { fails: 0, locked: 0 };
-  if (a.locked > now) return json({ ok: false, msg: 'অনেকবার ভুল। ' + Math.ceil((a.locked - now) / 60000) + ' মিনিট পরে চেষ্টা করুন।' }, 429);
+  const cl = await d
+    .prepare('INSERT INTO auth_ip (ip, fails, locked, ts) VALUES (?1, 0, ?2, ?3) ON CONFLICT(ip) DO UPDATE SET locked=?2, ts=?3 WHERE locked<=?3')
+    .bind(ip, now + GUARD, now)
+    .run();
+  if (cl.meta.changes !== 1) {
+    const a0 = await d.prepare('SELECT locked FROM auth_ip WHERE ip=?1').bind(ip).first();
+    const w = Math.max(1, Math.ceil(((a0 ? a0.locked : now + GUARD) - now) / 1000));
+    return json({ ok: false, msg: w > GUARD / 1000 ? 'অনেকবার ভুল। ' + human(w) + ' পরে চেষ্টা করুন।' : 'একটু অপেক্ষা করুন।', wait: w }, 429);
+  }
+  const a = (await d.prepare('SELECT fails FROM auth_ip WHERE ip=?1').bind(ip).first()) || { fails: 0 };
   let pw = '';
   try {
     pw = ((await req.formData()).get('password') || '').toString();
@@ -441,12 +497,12 @@ async function login(req, env, url) {
   if (!(await same(pw, env.ADMIN_PASSWORD))) {
     const lock = a.fails + 1 >= 5;
     await d.batch([
-      d.prepare('INSERT INTO auth_ip (ip, fails, locked, ts) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(ip) DO UPDATE SET fails=?2, locked=?3, ts=?4').bind(ip, lock ? 0 : a.fails + 1, lock ? now + 15 * 60000 : 0, now),
+      d.prepare('UPDATE auth_ip SET fails=?2, locked=?3, ts=?4 WHERE ip=?1').bind(ip, lock ? 0 : a.fails + 1, lock ? now + 15 * 60000 : 0, now),
       d.prepare('DELETE FROM auth_ip WHERE ts<?1').bind(now - 86400000),
     ]);
     return json({ ok: false, msg: 'ভুল পাসওয়ার্ড' }, 401);
   }
-  if (a.fails) await d.prepare('DELETE FROM auth_ip WHERE ip=?1').bind(ip).run();
+  await d.prepare('DELETE FROM auth_ip WHERE ip=?1').bind(ip).run();
   const exp = now + 7 * 86400000;
   return json({ ok: true }, 200, {
     'Set-Cookie': 'vs=' + (await token(env, exp)) + '; Path=/admin; Max-Age=604800; HttpOnly; Secure; SameSite=Strict',
@@ -475,6 +531,10 @@ async function adminState(env) {
     price: Number(await setting(env, 'price')),
     sales: (await setting(env, 'sales')) !== '0',
     tg: !!(env.TG_TOKEN && env.TG_CHAT),
+    shop: await setting(env, 'shop'),
+    logo: await setting(env, 'logo'),
+    img: await setting(env, 'img'),
+    slow: Number(await setting(env, 'slow')) || 0,
     ready: (await env.DB.prepare("SELECT COUNT(*) AS n FROM cust WHERE status='ready'").first()).n,
     low: Number(await setting(env, 'low')),
     wa: await setting(env, 'wa'),
@@ -489,9 +549,38 @@ const CUST_SQL =
   "(SELECT COALESCE(SUM(price),0) FROM orders WHERE cust_id=c.id AND state='done') AS cost, " +
   "(SELECT COALESCE(SUM(amount),0) FROM pay WHERE cust_id=c.id) AS paid, " +
   "(SELECT COUNT(*) FROM orders WHERE cust_id=c.id AND state='sent' AND ts>?1) AS pend FROM cust c ";
-async function adminCustomers(env) {
-  const r = await env.DB.prepare(CUST_SQL + "WHERE c.status<>'ready' ORDER BY c.id DESC LIMIT 300").bind(Date.now() - PEND_MS).all();
-  return json({ ok: true, list: r.results });
+const PAGE = 50;
+async function adminCustomers(env, url) {
+  const view = url.searchParams.get('view') || 'all';
+  const q = (url.searchParams.get('q') || '').trim().slice(0, 40);
+  const off = Math.max(0, Math.min(100000, Number(url.searchParams.get('off')) || 0));
+  const base = 'SELECT * FROM (' + CUST_SQL + "WHERE c.status<>'ready') x ";
+  const pend = Date.now() - PEND_MS;
+  const w = [];
+  const bind = [pend];
+  if (q) {
+    w.push("(name LIKE ?2 ESCAPE '!' OR phone LIKE ?2 ESCAPE '!' OR token LIKE ?2 ESCAPE '!')");
+    bind.push('%' + q.replace(/[!%_]/g, (c) => '!' + c) + '%');
+  }
+  let ord = 'id DESC';
+  if (view === 'dues') {
+    w.push('cost-paid>0');
+    ord = 'cost-paid DESC, id DESC';
+  } else if (view === 'run') {
+    w.push("cost-paid<=0 AND status='active' AND used<lim");
+  } else if (view === 'done') {
+    w.push("cost-paid<=0 AND NOT (status='active' AND used<lim)");
+  }
+  const n = bind.length;
+  const sql = base + (w.length ? 'WHERE ' + w.join(' AND ') : '') + ' ORDER BY ' + ord + ' LIMIT ?' + (n + 1) + ' OFFSET ?' + (n + 2);
+  const d = env.DB;
+  const r = await d.batch([
+    d.prepare(sql).bind(...bind, PAGE + 1, off),
+    d.prepare("SELECT COALESCE(SUM(cost-paid),0) AS due, COUNT(*) AS n FROM (SELECT (SELECT COALESCE(SUM(price),0) FROM orders WHERE cust_id=c.id AND state='done') AS cost, (SELECT COALESCE(SUM(amount),0) FROM pay WHERE cust_id=c.id) AS paid FROM cust c WHERE c.status<>'ready') WHERE cost-paid>0"),
+  ]);
+  const rows = r[0].results;
+  const more = rows.length > PAGE;
+  return json({ ok: true, list: rows.slice(0, PAGE), more, due: r[1].results[0].due, debtors: r[1].results[0].n });
 }
 async function adminCustomer(env, id) {
   if (!Number.isInteger(id)) return json({ ok: false, msg: 'ভুল আইডি' }, 400);
@@ -646,6 +735,97 @@ function csvCell(v) {
 function csvRow(a) {
   return a.map(csvCell).join(',');
 }
+
+// ---------- backup / restore ----------
+const RUNTIME_KEYS = ['tg', 'tl', 'to', 'alive'];
+async function adminBackup(env) {
+  const d = env.DB;
+  const r = await d.batch([
+    d.prepare('SELECT k, v FROM settings'),
+    d.prepare('SELECT id, token, name, phone, type, lim, used, status, created, given_at FROM cust ORDER BY id'),
+    d.prepare('SELECT id, cust_id, price, ts, state FROM orders ORDER BY id'),
+    d.prepare('SELECT id, cust_id, ts, amount, note FROM pay ORDER BY id'),
+    d.prepare('SELECT id, ts, kind, info FROM log ORDER BY id'),
+  ]);
+  const data = {
+    app: 'vending-cf',
+    v: 1,
+    ts: Date.now(),
+    settings: r[0].results.filter((x) => !RUNTIME_KEYS.includes(x.k)),
+    cust: r[1].results,
+    orders: r[2].results,
+    pay: r[3].results,
+    log: r[4].results,
+  };
+  const tz = (Number(env.TZ_H) || 0) * 3600000;
+  const dt = new Date(Date.now() + tz).toISOString().slice(0, 16).replace(/[-:]/g, '').replace('T', '-');
+  return new Response(JSON.stringify(data), {
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Disposition': 'attachment; filename="vending-backup-' + dt + '.json"',
+      'Cache-Control': 'no-store',
+    },
+  });
+}
+const isI = (x) => Number.isSafeInteger(x) && x >= 0;
+const isS = (x, n) => typeof x === 'string' && x.length <= n;
+function chunks(a, n) {
+  const o = [];
+  for (let i = 0; i < a.length; i += n) o.push(a.slice(i, i + n));
+  return o;
+}
+async function adminRestore(req, env) {
+  const txt = await req.text();
+  if (txt.length > 3500000) return bad('ফাইল অনেক বড় (৩.৫ MB-এর বেশি)');
+  let b;
+  try {
+    b = JSON.parse(txt);
+  } catch (e) {
+    return bad('ফাইলটি ব্যাকআপ ফাইল নয়');
+  }
+  if (!b || b.app !== 'vending-cf' || b.v !== 1 || b.confirm !== 'RESTORE') return bad('ব্যাকআপ ফাইল ঠিক নয় বা নিশ্চিতকরণ নেই');
+  const A = (x) => (Array.isArray(x) ? x : null);
+  const settings = A(b.settings), cust = A(b.cust), orders = A(b.orders), pay = A(b.pay), log = A(b.log);
+  if (!settings || !cust || !orders || !pay || !log) return bad('ব্যাকআপে কিছু অংশ নেই');
+  const okSet = settings.every((x) => x && isS(x.k, 40) && isS(x.v, 2000) && !RUNTIME_KEYS.includes(x.k));
+  const ids = new Set();
+  const toks = new Set();
+  let okC = true;
+  for (const c of cust) {
+    if (!c || !isI(c.id) || c.id < 1 || ids.has(c.id) || !isS(c.token, 6) || !/^\d{6}$/.test(c.token) || toks.has(c.token) || !isS(c.name, 60) || !isS(c.phone, 20) ||
+      !['adv', 'credit'].includes(c.type) || !isI(c.lim) || !isI(c.used) || !['ready', 'active', 'off'].includes(c.status) || !isI(c.created) ||
+      !(c.given_at === null || c.given_at === undefined || isI(c.given_at))) { okC = false; break; }
+    ids.add(c.id);
+    toks.add(c.token);
+  }
+  const okO = orders.every((o) => o && isI(o.id) && o.id >= 1 && ids.has(o.cust_id) && isI(o.price) && isI(o.ts) && ['sent', 'done', 'fail', 'refund'].includes(o.state));
+  const okP = pay.every((p) => p && isI(p.id) && ids.has(p.cust_id) && Number.isSafeInteger(p.amount) && isI(p.ts) && isS(p.note, 200));
+  const okL = log.every((l) => l && isI(l.id) && isI(l.ts) && isS(l.kind, 20) && (l.info === null || l.info === undefined || isS(l.info, 200)));
+  if (!okSet || !okC || !okO || !okP || !okL) return bad('ব্যাকআপের তথ্য ঠিক নয়, কিছুই বদলানো হয়নি');
+  const parts = [
+    ...chunks(cust, 800).map((x) => ['INSERT INTO cust (id, token, name, phone, type, lim, used, status, created, given_at) SELECT json_extract(value,\'$.id\'), json_extract(value,\'$.token\'), json_extract(value,\'$.name\'), json_extract(value,\'$.phone\'), json_extract(value,\'$.type\'), json_extract(value,\'$.lim\'), json_extract(value,\'$.used\'), json_extract(value,\'$.status\'), json_extract(value,\'$.created\'), json_extract(value,\'$.given_at\') FROM json_each(?1)', x]),
+    ...chunks(orders, 1500).map((x) => ['INSERT INTO orders (id, cust_id, price, ts, state) SELECT json_extract(value,\'$.id\'), json_extract(value,\'$.cust_id\'), json_extract(value,\'$.price\'), json_extract(value,\'$.ts\'), json_extract(value,\'$.state\') FROM json_each(?1)', x]),
+    ...chunks(pay, 1500).map((x) => ['INSERT INTO pay (id, cust_id, ts, amount, note) SELECT json_extract(value,\'$.id\'), json_extract(value,\'$.cust_id\'), json_extract(value,\'$.ts\'), json_extract(value,\'$.amount\'), json_extract(value,\'$.note\') FROM json_each(?1)', x]),
+    ...chunks(log, 2000).map((x) => ['INSERT INTO log (id, ts, kind, info) SELECT json_extract(value,\'$.id\'), json_extract(value,\'$.ts\'), json_extract(value,\'$.kind\'), json_extract(value,\'$.info\') FROM json_each(?1)', x]),
+  ];
+  if (parts.length > 35) return bad('ডেটা এত বড় যে এক ধাপে ফেরানো যাবে না, কিছুই বদলানো হয়নি');
+  const d = env.DB;
+  const st = [
+    d.prepare('DELETE FROM orders'),
+    d.prepare('DELETE FROM pay'),
+    d.prepare('DELETE FROM cust'),
+    d.prepare('DELETE FROM log'),
+    d.prepare("DELETE FROM cmds WHERE type='GO'"),
+    ...settings.map((x) => d.prepare('INSERT OR REPLACE INTO settings (k, v) VALUES (?1, ?2)').bind(x.k, x.v)),
+    ...parts.map(([q, rows]) => d.prepare(q).bind(JSON.stringify(rows))),
+    d.prepare("INSERT OR IGNORE INTO cmds (id, type, at) SELECT MAX(id), 'XX', 0 FROM orders WHERE id IS NOT NULL"),
+    d.prepare("DELETE FROM cmds WHERE type='XX'"),
+  ];
+  if (st.length > 49) return bad('সেটিংস অনেক বেশি, কিছুই বদলানো হয়নি');
+  await d.batch(st);
+  return json({ ok: true, msg: 'ফেরানো হয়েছে: ক্রেতা ' + cust.length + ', বিক্রি ' + orders.length + ', জমা ' + pay.length });
+}
+
 async function adminExport(env, what) {
   const tz = (Number(env.TZ_H) || 0) * 3600000;
   const fmt = (t) => (t ? new Date(t + tz).toISOString().replace('T', ' ').slice(0, 19) : '');
@@ -692,6 +872,23 @@ async function adminSettings(req, env) {
   if (b.sales !== undefined) {
     if (typeof b.sales !== 'boolean') return json({ ok: false, msg: 'ভুল মান' }, 400);
     await d.prepare("UPDATE settings SET v=?1 WHERE k='sales'").bind(b.sales ? '1' : '0').run();
+  }
+  if (b.shop !== undefined) {
+    const v = String(b.shop).trim();
+    if (v.length > 40 || /[<>]/.test(v)) return bad('দোকানের নাম ৪০ অক্ষরের মধ্যে, < > ছাড়া');
+    await d.prepare("UPDATE settings SET v=?1 WHERE k='shop'").bind(v).run();
+  }
+  for (const k of ['logo', 'img']) {
+    if (b[k] !== undefined) {
+      const v = String(b[k]).trim();
+      if (v && (v.length > 500 || !/^https:\/\/[^\s"'<>()\\]+$/.test(v))) return bad('ছবির লিংক https:// দিয়ে শুরু, ফাঁকা বা বিশেষ চিহ্ন ছাড়া হতে হবে');
+      await d.prepare('UPDATE settings SET v=?1 WHERE k=?2').bind(v, k).run();
+    }
+  }
+  if (b.slow !== undefined) {
+    const l = Number(b.slow);
+    if (!Number.isInteger(l) || l < 0 || l > 40) return bad('সংখ্যা ঠিক নয়');
+    await d.prepare("UPDATE settings SET v=?1 WHERE k='slow'").bind(String(l)).run();
   }
   if (b.low !== undefined) {
     const l = Number(b.low);
@@ -765,14 +962,20 @@ function post(u,d,cb){fetch(u,{method:'POST',headers:{'Content-Type':'applicatio
 fetch('/api/status').then(function(r){return r.json()}).then(function(j){
  if(!j.online)$('ms').textContent='মেশিন এখন সংযুক্ত নেই';else if(j.soldout)$('ms').textContent='প্যাকেট শেষ';
  $('wa').href='https://wa.me/'+j.wa+'?text='+encodeURIComponent('আসসালামু আলাইকুম, আমি ভেন্ডিং মেশিন থেকে প্যাকেট নিতে চাই। আমাকে একটি টোকেন দিন।')}).catch(function(){});
-function cd(n,b,lab){b.disabled=true;var t=n;b.textContent=lab+' ('+t+')';var i=setInterval(function(){t--;if(t<=0){clearInterval(i);b.disabled=false;b.textContent=lab}else b.textContent=lab+' ('+t+')'},1000)}
+function p2(x){return (x<10?'0':'')+x}
+function fmt(s){s=Math.max(0,Math.ceil(s));var h=Math.floor(s/3600),m=Math.floor((s%3600)/60);return (h>0?h+':':'')+p2(m)+':'+p2(s%60)}
+var CI={};
+function cd(n,b,lab,key){var end=Date.now()+n*1000;if(key){try{localStorage.setItem(key,String(end))}catch(e){}}b.disabled=true;if(CI[b.id])clearInterval(CI[b.id]);
+ function tick(){var r=(end-Date.now())/1000;if(r<=0){clearInterval(CI[b.id]);b.disabled=false;b.textContent=lab;if(key){try{localStorage.removeItem(key)}catch(e){}}}else b.textContent=lab+' ('+fmt(r)+')'}
+ tick();CI[b.id]=setInterval(tick,500)}
+(function(){try{var e=Number(localStorage.getItem('vl')||0);if(e>Date.now())cd((e-Date.now())/1000,$('go'),'দেখুন','vl');else localStorage.removeItem('vl')}catch(x){}})();
 function show(j){$('a').style.display='none';$('b').style.display='block';$('who').textContent=j.name?('স্বাগতম, '+j.name):'স্বাগতম';$('left').textContent='আপনার বাকি প্যাকেট: '+j.left+(j.price?' (প্রতিটি '+j.price+' টাকা)':'');$('get').style.display=j.left>0?'inline-block':'none'}
 $('go').onclick=function(){T=$('t').value.trim();m.textContent='';$('go').disabled=true;
- post('/api/token',{token:T},function(j){$('go').disabled=false;if(j.ok){if($('rm').checked){ss(T);$('fg').style.display='inline-block'}else ss('');show(j)}else{note(j.msg,j.closed?'info':'error');if(j.wait)cd(Math.min(j.wait,60),$('go'),'দেখুন')}})};
+ post('/api/token',{token:T},function(j){$('go').disabled=false;if(j.ok){if($('rm').checked){ss(T);$('fg').style.display='inline-block'}else ss('');show(j)}else{note(j.msg,j.closed?'info':'error');if(j.wait)cd(j.wait,$('go'),'দেখুন','vl')}})};
 $('get').onclick=function(){$('get').disabled=true;m.textContent='পাঠানো হচ্ছে...';
  post('/api/push',{token:T},function(j){m.textContent='';if(j.ok)toast(j.msg);else note(j.msg,j.wait&&j.ok===false&&j.msg.indexOf('অপেক্ষা')>=0?'info':'error');if(j.left!==undefined)$('left').textContent='আপনার বাকি প্যাকেট: '+j.left;
   if(j.left===0)$('get').style.display='none';
-  if(j.wait)cd(Math.min(j.wait,60),$('get'),L);else $('get').disabled=false})};
+  if(j.wait)cd(j.wait,$('get'),L);else $('get').disabled=false})};
 </script>`;
 
 const LOGIN = () =>
@@ -784,7 +987,22 @@ const LOGIN = () =>
   '.catch(function(){m.textContent="সংযোগ সমস্যা"})};</script>';
 
 const ADMIN = `<!doctype html><title>অ্যাডমিন</title>${STYLE}${SWAL}
-<h2>অ্যাডমিন</h2>
+<style>
+#hd{position:sticky;top:0;z-index:5;background:#fff;margin:-14px -14px 12px;padding:8px 10px;box-shadow:0 1px 4px #0003}
+#hd .t{display:flex;justify-content:space-between;align-items:center;gap:8px}
+#bs{font-size:15px;padding:4px 10px;border-radius:12px;background:#ddd}
+#bs.on{background:#bfe9cf}#bs.po{background:#ffe9a8}#bs.off{background:#f5c2c2}
+#tb{display:flex;gap:4px;margin-top:8px}
+#tb button,#vt button{flex:1;font-size:16px;padding:9px 2px;margin:0;background:#e3e5e8;color:#222;border-radius:8px}
+#tb button.on,#vt button.on{background:#0a7;color:#fff}
+#vt{display:flex;gap:4px;margin:6px 0}
+.pg{display:none}.pg.on{display:block}
+.pv{max-width:150px;max-height:90px;display:none;margin:4px 0;border-radius:8px}
+</style>
+<div id=hd><div class=t><b>অ্যাডমিন</b><span id=bs>...</span><button id=rf class="g sm" style="margin:0">রিফ্রেশ</button></div>
+<div id=tb><button data-p=home>হোম</button><button data-p=tok>টোকেন</button><button data-p=cus>ক্রেতা</button><button data-p=set>সেটিংস</button></div></div>
+
+<div class=pg id=p_home>
 <div class=c id=s>লোড হচ্ছে...</div>
 <div style="text-align:center">
 <button id=sw2 class=g>বিক্রি: ...</button>
@@ -792,15 +1010,16 @@ const ADMIN = `<!doctype html><title>অ্যাডমিন</title>${STYLE}${S
 <button class="b r" data-u="/admin/api/reboot" data-t="রিবুট">রিবুট</button>
 <p id=m></p>
 </div>
-<div class=c><b>সেটিংস</b><br>দাম (প্রতি প্যাকেট, টাকা)<input id=pr type=number inputmode=numeric>
-<button id=sp>সেভ</button><br>হোয়াটসঅ্যাপ নম্বর (৮৮০ সহ)<input id=wn inputmode=numeric><button id=sw>সেভ</button><br>তৈরি টোকেন কমে গেলে সতর্কতা (এই সংখ্যা বা কম হলে)<input id=lw2 type=number inputmode=numeric><button id=sl>সেভ</button><br><button id=ul class=g>সব টোকেন-লক খুলুন</button><br><span id=tgs class=s></span> <button id=tgt class="g sm">টেলিগ্রাম পরীক্ষা</button></div>
+</div>
+
+<div class=pg id=p_tok>
 <div class=c id=lw style="display:none;background:#fde;color:#a00;font-weight:bold"></div>
 <div class=c><b>তৈরি টোকেন (বন্ধ অবস্থায় থাকে, কপি করলে চালু হয়)</b><br>
 <input id=gc type=number inputmode=numeric placeholder="কতগুলো বানাবেন (১–৫০)"><input id=gl type=number inputmode=numeric placeholder="প্রতিটিতে কতটি প্যাকেট">
 <button class="g sm" data-q=1>১</button><button class="g sm" data-q=2>২</button><button class="g sm" data-q=5>৫</button>
 <button id=gb>বানান</button>
-<div id=rl style="margin-top:8px">...</div>
-<b>দেওয়া হয়েছে (সর্বশেষ)</b><div id=gv>...</div></div>
+<div id=rl style="margin-top:8px">...</div></div>
+<div class=c><b>দেওয়া হয়েছে (সর্বশেষ)</b><div id=gv>...</div></div>
 <div class=c><b>নতুন ক্রেতা</b><br>
 <select id=nt><option value=adv>অগ্রিম (টাকা আগে)</option><option value=credit>বাকি (প্যাকেট আগে)</option></select>
 <input id=nn placeholder="নাম"><input id=np placeholder="ফোন (বাকিতে বাধ্যতামূলক)" inputmode=tel>
@@ -808,9 +1027,34 @@ const ADMIN = `<!doctype html><title>অ্যাডমিন</title>${STYLE}${S
 <input id=nk placeholder="টোকেন (ফাঁকা = এলোমেলো ৬ সংখ্যা)" inputmode=numeric maxlength=6>
 <label><input id=npd type=checkbox checked style="width:auto"> অগ্রিমে টাকা পেয়েছি (দাম x প্যাকেট জমা হবে)</label><br>
 <button id=nc>সেভ</button><p id=nm></p></div>
-<div class=c><b>ক্রেতা</b> <button id=e1 class="g sm">CSV: ক্রেতা</button><button id=e2 class="g sm">CSV: বিক্রি</button><div id=cl>...</div></div>
+</div>
+
+<div class=pg id=p_cus>
+<div class=c><b>মোট পাওনা: <span id=td>-</span></b> <span id=tn class=s></span>
+<input id=qs placeholder="নাম / ফোন / টোকেন দিয়ে খুঁজুন">
+<div id=vt><button data-v=dues>পাওনা</button><button data-v=run>চলমান</button><button data-v=done>শেষ</button></div>
+<div id=cl>...</div>
+<div style="text-align:center"><button id=cm class=g style="display:none">আরও দেখুন</button></div>
+<button id=e1 class="g sm">CSV: ক্রেতা</button><button id=e2 class="g sm">CSV: বিক্রি</button></div>
 <div class=c id=dt style="display:none"></div>
-<div style="text-align:center"><button id=rf class=g>রিফ্রেশ</button><button id=lo class=g>লগআউট</button></div>
+</div>
+
+<div class=pg id=p_set>
+<div class=c><b>দাম ও যোগাযোগ</b><br>দাম (প্রতি প্যাকেট, টাকা)<input id=pr type=number inputmode=numeric>
+<button id=sp>সেভ</button><br>হোয়াটসঅ্যাপ নম্বর (৮৮০ সহ)<input id=wn inputmode=numeric><button id=sw>সেভ</button></div>
+<div class=c><b>দোকানের পরিচয়</b><br>দোকানের নাম<input id=sn maxlength=40>
+লোগোর লিংক (https://...)<input id=lg inputmode=url><img id=lgp class=pv alt="">
+প্যাকেটের ছবির লিংক (https://...)<input id=im inputmode=url><img id=imp class=pv alt="">
+<button id=sd>সেভ</button></div>
+<div class=c><b>সতর্কতা</b><br>তৈরি টোকেন কমে গেলে (এই সংখ্যা বা কম হলে)<input id=lw2 type=number inputmode=numeric><button id=sl>সেভ</button><br>
+স্টক কমে এলে টেলিগ্রাম বার্তা (এতগুলো স্লট বা কম থাকলে, ০ = বন্ধ)<input id=sk type=number inputmode=numeric><button id=ss>সেভ</button><br>
+<span id=tgs class=s></span> <button id=tgt class="g sm">টেলিগ্রাম পরীক্ষা</button></div>
+<div class=c><b>নিরাপত্তা</b><br><button id=ul class=g>সব টোকেন-লক খুলুন</button></div>
+<div class=c><b>ব্যাকআপ</b><br><span class=s>ব্যাকআপ ফাইল শুধু আপনার ফোনে নামে, GitHub বা সার্ভারে যায় না। ফাইলে ক্রেতার নাম-ফোন থাকে, সাবধানে রাখুন।</span><br>
+<button id=bk>ব্যাকআপ নামান</button><br>
+<input id=rfl type=file accept=".json,application/json"><button id=rs class=r>ব্যাকআপ থেকে ফেরান</button></div>
+<div style="text-align:center"><button id=lo class=g>লগআউট</button></div>
+</div>
 <script>
 ${SWJS}
 var K={refund:'ফেরত',remote:'দূর',local:'লোকাল',refill:'রিফিল',reboot:'রিবুট',fail:'ব্যর্থ'},cur=null,n=0,curC=0;
@@ -820,18 +1064,36 @@ function fd(t){return new Date(t).toLocaleString('bn-BD')}
 function api(u,d,cb){var o=d===null?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)};
  fetch(u,o).then(function(r){if(r.status==401&&u.indexOf('login')<0){location.reload();return}return r.json()}).then(function(j){if(j)cb(j)}).catch(function(){note('সংযোগ সমস্যা','error')})}
 function due(c){var x=c.cost-c.paid;return x>0?'পাওনা ৳'+x:(x<0?'অগ্রিম জমা ৳'+(-x):'হিসাব সমান')}
-function ld(){api('/admin/api/state',null,function(j){var h='<b>স্টক</b><br>';
+var FS=false;
+function ld(force){api('/admin/api/state',null,function(j){var h='<b>স্টক</b><br>';
  for(var i=0;i<j.stock.length;i+=2)h+='মোটর '+(i/2+1)+': সামনে '+(j.stock[i]=='1'?'আছে':'নেই')+', পেছনে '+(j.stock[i+1]=='1'?'আছে':'নেই')+' <button class="g sm" data-rm="'+(i/2+1)+'">রিফিল</button><br>';
  if(!j.stock)h+='এখনো তথ্য আসেনি<br>';
- h+='<br><b>বোর্ড:</b> '+(j.ws?'সংযুক্ত (লাইভ)':j.online?'সংযুক্ত (পোলিং)':'বিচ্ছিন্ন')+(!j.ws&&j.age!==null?' (শেষ '+j.age+' সেকেন্ড আগে)':'')+'<br>';
+ var bs=$('bs');bs.textContent=j.ws?'● লাইভ':j.online?'● পোলিং':'● বিচ্ছিন্ন'+(j.age!==null?' ('+j.age+' সে.)':'');bs.className=j.ws?'on':j.online?'po':'off';
+ h+='<br>';
  h+='<b>আজকের বিক্রি:</b> '+(j.today.remote+j.today.local-j.today.refund)+' (দূর '+j.today.remote+', লোকাল '+j.today.local+(j.today.refund?', ফেরত '+j.today.refund:'')+')<br><br><b>শেষ ঘটনা</b><br>';
  j.log.forEach(function(x){h+=esc(fd(x.ts))+' — '+esc(K[x.kind]||x.kind)+(x.info?' ('+esc(x.info)+')':'')+'<br>'});
- $('s').innerHTML=h;TG=j.tg;$('tgs').textContent=j.tg?'টেলিগ্রাম: সেট আছে':'টেলিগ্রাম: সেট নেই';Array.prototype.forEach.call($('s').querySelectorAll('button[data-rm]'),function(b){b.onclick=function(){var k=b.getAttribute('data-rm');ask('মোটর '+k+' রিফিল করা হয়েছে বলে চিহ্নিত করবেন? (বাস্তবে প্যাকেট ভরার পর চাপুন)',function(){fetch('/admin/api/refill?m='+k,{method:'POST'}).then(function(r){return r.json()}).then(function(x){if(x.ok){toast(x.msg);setTimeout(ld,12000)}else note(x.msg,'error')}).catch(function(){note('সংযোগ সমস্যা','error')})})}});SALES=j.sales;$('sw2').textContent='বিক্রি: '+(j.sales?'চালু':'বন্ধ');$('sw2').className=j.sales?'g':'r';$('pr').value=j.price;$('wn').value=j.wa;$('lw2').value=j.low;
+ $('s').innerHTML=h;TG=j.tg;$('tgs').textContent=j.tg?'টেলিগ্রাম: সেট আছে':'টেলিগ্রাম: সেট নেই';Array.prototype.forEach.call($('s').querySelectorAll('button[data-rm]'),function(b){b.onclick=function(){var k=b.getAttribute('data-rm');ask('মোটর '+k+' রিফিল করা হয়েছে বলে চিহ্নিত করবেন? (বাস্তবে প্যাকেট ভরার পর চাপুন)',function(){fetch('/admin/api/refill?m='+k,{method:'POST'}).then(function(r){return r.json()}).then(function(x){if(x.ok){toast(x.msg);setTimeout(ld,12000)}else note(x.msg,'error')}).catch(function(){note('সংযোগ সমস্যা','error')})})}});SALES=j.sales;$('sw2').textContent='বিক্রি: '+(j.sales?'চালু':'বন্ধ');$('sw2').className=j.sales?'g':'r';if(!FS||force===true){FS=true;$('pr').value=j.price;$('wn').value=j.wa;$('lw2').value=j.low;$('sn').value=j.shop;$('lg').value=j.logo;$('im').value=j.img;$('sk').value=j.slow;pv('lg','lgp');pv('im','imp')}
  var w=$('lw');if(j.ready<=j.low){w.style.display='block';w.textContent='সতর্কতা: তৈরি টোকেন মাত্র '+j.ready+'টি আছে, আরও বানান'}else w.style.display='none'})}
-function lc(){api('/admin/api/customers',null,function(j){var h='';
- j.list.forEach(function(c){h+='<div class=k data-i="'+c.id+'" style="cursor:pointer"><b>'+esc(c.name||'(নামহীন)')+'</b> '+esc(c.phone)+(c.status=='off'?' <span class=r style="color:#c33">[বন্ধ]</span>':'')+'<br><span class=s>'+(c.type=='adv'?'অগ্রিম':'বাকি')+' | '+c.used+'/'+c.lim+(c.pend?' (+'+c.pend+' চলছে)':'')+' | '+due(c)+'</span></div>'});
- $('cl').innerHTML=h||'কেউ নেই';
- Array.prototype.forEach.call($('cl').querySelectorAll('.k'),function(e){e.onclick=function(){oc(Number(e.getAttribute('data-i')))}})})}
+var CV='dues',CO=0,QT=null;
+function lc(more){if(more!==true)CO=0;var q=$('qs').value.trim();
+ api('/admin/api/customers?view='+(q?'all':CV)+'&off='+CO+(q?'&q='+encodeURIComponent(q):''),null,function(j){var h='';
+ j.list.forEach(function(c){h+='<div class=k data-i="'+c.id+'" style="cursor:pointer"><b>'+esc(c.name||'(নামহীন)')+'</b> '+esc(c.phone)+(c.status=='off'?' <span style="color:#c33">[বন্ধ]</span>':'')+'<br><span class=s>'+(c.type=='adv'?'অগ্রিম':'বাকি')+' | '+c.used+'/'+c.lim+(c.pend?' (+'+c.pend+' চলছে)':'')+' | '+due(c)+'</span></div>'});
+ $('td').textContent='৳'+j.due;$('tn').textContent='('+j.debtors+' জন বাকিদার)';
+ if(CO==0)$('cl').innerHTML='';
+ if(h)$('cl').insertAdjacentHTML('beforeend',h);else if(CO==0)$('cl').innerHTML='কেউ নেই';
+ $('cm').style.display=j.more?'inline-block':'none'})}
+function setv(v){CV=v;Array.prototype.forEach.call(document.querySelectorAll('#vt button'),function(b){b.className=b.getAttribute('data-v')==v?'on':''});lc()}
+$('cl').onclick=function(ev){var e=ev.target;while(e&&e!==this&&!(e.getAttribute&&e.getAttribute('data-i')))e=e.parentNode;if(e&&e!==this)oc(Number(e.getAttribute('data-i')))};
+$('cm').onclick=function(){CO+=50;lc(true)};
+$('qs').oninput=function(){clearTimeout(QT);QT=setTimeout(function(){lc()},350)};
+Array.prototype.forEach.call(document.querySelectorAll('#vt button'),function(b){b.onclick=function(){$('qs').value='';setv(b.getAttribute('data-v'))}});
+function tab(p){if(['home','tok','cus','set'].indexOf(p)<0)p='home';
+ Array.prototype.forEach.call(document.querySelectorAll('.pg'),function(e){e.className='pg'+(e.id=='p_'+p?' on':'')});
+ Array.prototype.forEach.call(document.querySelectorAll('#tb button'),function(b){b.className=b.getAttribute('data-p')==p?'on':''});
+ try{history.replaceState(null,'','#'+p)}catch(e){location.hash=p}window.scrollTo(0,0)}
+Array.prototype.forEach.call(document.querySelectorAll('#tb button'),function(b){b.onclick=function(){tab(b.getAttribute('data-p'))}});
+function pv(i,p){var v=$(i).value.trim(),m=$(p);if(!v){m.style.display='none';return}m.onload=function(){m.style.display='block'};m.onerror=function(){m.style.display='none'};m.src=v}
+$('lg').oninput=function(){pv('lg','lgp')};$('im').oninput=function(){pv('im','imp')};
 function oc(id){curC=id;api('/admin/api/customer?id='+id,null,function(j){if(!j.ok){note(j.msg,'error');return}var c=j.c;
  var h='<b>'+esc(c.name||'(নামহীন)')+'</b> '+esc(c.phone)+'<br>টোকেন: <b>'+esc(c.token)+'</b> | '+(c.type=='adv'?'অগ্রিম':'বাকি')+' | '+(c.status=='off'?'বন্ধ':'চালু')+'<br>নিয়েছেন '+c.used+' / সীমা '+c.lim+' | '+due(c)+'<br>'
  +'<input id=pa type=number inputmode=numeric placeholder="টাকা জমা (টাকা)"><input id=pn placeholder="নোট (ঐচ্ছিক)"><button id=pb>টাকা জমা</button><br>'
@@ -884,6 +1146,14 @@ function act(a,d){api('/admin/api/c/'+a,d,function(j){if(!j.ok){note(j.msg,'erro
 $('nc').onclick=function(){api('/admin/api/c/new',{type:$('nt').value,name:$('nn').value,phone:$('np').value,lim:Number($('nl').value),token:$('nk').value.trim(),paid:$('npd').checked},function(j){
  if(!j.ok){$('nm').textContent=j.msg;return}$('nm').textContent='তৈরি হয়েছে। টোকেন: '+j.token;$('nn').value=$('np').value=$('nl').value=$('nk').value='';lc()})};
 $('sp').onclick=function(){api('/admin/api/settings',{price:Number($('pr').value)},function(j){if(j.ok)toast('সেভ হয়েছে');else note(j.msg,'error')})};
+$('sd').onclick=function(){api('/admin/api/settings',{shop:$('sn').value,logo:$('lg').value,img:$('im').value},function(j){if(j.ok)toast('সেভ হয়েছে');else note(j.msg,'error')})};
+$('ss').onclick=function(){api('/admin/api/settings',{slow:Number($('sk').value)},function(j){if(j.ok)toast('সেভ হয়েছে');else note(j.msg,'error')})};
+$('bk').onclick=function(){location.href='/admin/api/backup'};
+$('rs').onclick=function(){var f=$('rfl').files[0];if(!f){note('আগে ব্যাকআপ ফাইল বাছুন','error');return}
+ ask('সতর্কতা: বর্তমান সব ক্রেতা, বিক্রি ও জমার তথ্য মুছে ব্যাকআপের তথ্য বসবে। চালিয়ে যাবেন?',function(){
+  ask('দ্বিতীয়বার নিশ্চিত করুন: এটা আর ফেরানো যাবে না (আগে নতুন ব্যাকআপ নামিয়ে নিন)। সত্যিই ফেরাবেন?',function(){
+   var r=new FileReader();r.onload=function(){var o;try{o=JSON.parse(r.result)}catch(e){note('ফাইলটি ব্যাকআপ ফাইল নয়','error');return}o.confirm='RESTORE';
+    api('/admin/api/restore',o,function(j){if(j.ok){note(j.msg,'success');FS=false;ld();lc();lr()}else note(j.msg,'error')})};r.readAsText(f)})})};
 $('sw').onclick=function(){api('/admin/api/settings',{wa:$('wn').value},function(j){if(j.ok)toast('সেভ হয়েছে');else note(j.msg,'error')})};
 $('sw2').onclick=function(){ask(SALES?'বিক্রি বন্ধ করবেন? (গ্রাহক টোকেন দিয়ে প্যাকেট নিতে পারবে না)':'বিক্রি চালু করবেন?',function(){api('/admin/api/settings',{sales:!SALES},function(j){if(j.ok){toast('হয়েছে');ld()}else note(j.msg,'error')})})};
 $('tgt').onclick=function(){fetch('/admin/api/tgtest',{method:'POST'}).then(function(r){return r.json()}).then(function(x){if(x.ok)toast(x.msg);else note(x.msg,'error')}).catch(function(){note('সংযোগ সমস্যা','error')})};
@@ -893,11 +1163,11 @@ $('ul').onclick=function(){api('/admin/api/c/unlock',{},function(j){if(j.ok)toas
 $('sl').onclick=function(){api('/admin/api/settings',{low:Number($('lw2').value)},function(j){if(j.ok)toast('সেভ হয়েছে');else note(j.msg,'error');ld()})};
 Array.prototype.forEach.call(document.querySelectorAll('button[data-q]'),function(b){b.onclick=function(){$('gl').value=b.getAttribute('data-q')}});
 $('gb').onclick=function(){api('/admin/api/c/gen',{count:Number($('gc').value),lim:Number($('gl').value)},function(j){if(!j.ok){note(j.msg,'error');return}$('gc').value='';toast(j.count+'টি টোকেন তৈরি হয়েছে');lr();ld()})};
-$('rf').onclick=function(){ld();lc();lr()};
+$('rf').onclick=function(){ld(true);lc();lr()};
 $('lo').onclick=function(){fetch('/admin/logout',{method:'POST'}).then(function(){location.reload()})};
 var bs=document.querySelectorAll('.b');Array.prototype.forEach.call(bs,function(b){b.onclick=function(){
  if(cur!==b){Array.prototype.forEach.call(bs,function(x){x.textContent=x.dataset.t});cur=b;b.textContent='নিশ্চিত? আবার চাপুন';return}
  b.disabled=true;fetch(b.dataset.u,{method:'POST'}).then(function(r){return r.json()}).then(function(j){$('m').textContent=j.msg;
  b.disabled=false;b.textContent=b.dataset.t;cur=null;setTimeout(ld,12000)}).catch(function(){$('m').textContent='সংযোগ সমস্যা';b.disabled=false;cur=null})}});
-ld();lc();lr();setInterval(function(){if(!document.hidden&&n++<40)ld()},15000);
+setv('dues');lr();tab(location.hash.slice(1));ld();setInterval(function(){if(!document.hidden&&n++<40)ld()},15000);
 </script>`;
