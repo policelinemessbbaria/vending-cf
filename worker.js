@@ -1094,12 +1094,12 @@ const PUBLIC = `<!doctype html><html lang="bn"><head><meta charset="utf-8"><meta
 <style>
 *{box-sizing:border-box}
 body{margin:0;background:#2a1b14;color:#f6ebd9;font-family:'Hind Siliguri',sans-serif;font-size:18px}
-.w{max-width:460px;margin:0 auto;padding:26px 22px calc(112px + env(safe-area-inset-bottom));display:flex;flex-direction:column;gap:18px}
+.w{max-width:460px;margin:0 auto;padding:22px 22px calc(112px + env(safe-area-inset-bottom));display:flex;flex-direction:column;gap:14px}
 .hd{font-family:'Noto Serif Bengali',serif}
-#top{display:flex;flex-direction:column;align-items:center;gap:8px;text-align:center}
-#lg{display:none;width:64px;height:64px;border-radius:50%;background:#3d2a1e;border:1px solid #e8b54d;align-items:center;justify-content:center;overflow:hidden;font-size:28px;color:#e8b54d}
+#top{display:flex;align-items:center;justify-content:center;gap:12px;text-align:center}
+#lg{display:none;flex:none;width:48px;height:48px;border-radius:50%;background:#3d2a1e;border:1px solid #e8b54d;align-items:center;justify-content:center;overflow:hidden;font-size:28px;color:#e8b54d}
 #lg img{width:100%;height:100%;object-fit:cover}
-#sn{font-size:28px;font-weight:700;line-height:1.2}
+#sn{font-size:26px;font-weight:700;line-height:1.2}
 #nt{display:none;border-top:1px solid #e8b54d;border-bottom:1px solid #e8b54d;padding:10px 4px;font-size:16px;line-height:1.5;text-align:center}
 #nt a{color:#e8b54d}
 #nt img{max-width:100%;height:auto}
@@ -1108,7 +1108,8 @@ body{margin:0;background:#2a1b14;color:#f6ebd9;font-family:'Hind Siliguri',sans-
 .cells{display:flex;gap:8px;justify-content:center}
 .cell{width:46px;height:58px;border:2px solid #e8b54d;border-radius:8px;background:#3d2a1e;color:#f6ebd9;font-family:inherit;font-size:28px;font-weight:600;text-align:center;padding:0}
 .cell:focus{outline:3px solid #f6d58a}
-.row1{display:flex;align-items:center;gap:10px;min-height:44px;color:#d9c3a1;font-size:16px;margin-top:6px}
+.row1{display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:44px;color:#d9c3a1;font-size:16px;margin-top:6px}
+.row1 label{display:flex;align-items:center;gap:10px;min-height:44px}
 .row1 input{width:22px;height:22px;accent-color:#e8b54d}
 .btn{width:100%;height:64px;border:0;border-radius:12px;background:#e8b54d;color:#2a1b14;font-family:inherit;font-size:24px;font-weight:700}
 .btn:disabled{background:#a28a52}
@@ -1129,9 +1130,9 @@ html{scroll-padding-bottom:96px}
 .r2{display:flex;justify-content:space-between;gap:8px;padding:8px 0;border-top:1px solid #5a4030;font-size:16px}
 .r2:first-of-type{border-top:0}
 #m{margin:0;text-align:center;min-height:0}
+#m:empty{display:none}
 </style><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.7.2/css/fontawesome.min.css"><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.7.2/css/brands.min.css">${SWAL}</head><body><div class="w">
 <div id="top"><div id="lg"></div><div id="sn" class="hd"></div></div>
-<div id="nt"></div>
 <img id="pi" alt="">
 <div id="a">
 <div class="lab hd">আপনার ৬ অঙ্কের টোকেন দিন</div>
@@ -1143,8 +1144,7 @@ html{scroll-padding-bottom:96px}
 <input class="cell" id="c4" inputmode="numeric" autocomplete="off" aria-label="টোকেনের ৫ম অঙ্ক">
 <input class="cell" id="c5" inputmode="numeric" autocomplete="off" aria-label="টোকেনের ৬ষ্ঠ অঙ্ক">
 </div>
-<label class="row1"><input id="rm" type="checkbox"> এই ফোনে টোকেন মনে রাখুন</label>
-<div style="text-align:center"><button id="fg" class="lk" style="display:none">মুছে ফেলুন</button></div>
+<div class="row1"><label><input id="rm" type="checkbox"> টোকেন মনে রাখুন</label><button id="fg" class="lk" style="display:none">মুছে ফেলুন</button></div>
 <button id="go" class="btn" style="margin-top:12px">দেখুন</button>
 </div>
 <div id="b" style="display:none;flex-direction:column;gap:16px">
@@ -1159,6 +1159,7 @@ html{scroll-padding-bottom:96px}
 <div style="text-align:center"><button id="out" class="lk">অন্য টোকেন দিন</button></div>
 </div>
 <p id="m"></p>
+<div id="nt"></div>
 </div>
 <nav id="bar" aria-label="মেশিনের তথ্য">
 <div class="bc"><span id="dot" class="dot"></span><span id="mst">…</span></div>
