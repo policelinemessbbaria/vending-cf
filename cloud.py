@@ -98,31 +98,86 @@ def run(g):
  pend=['']
  lastid=['']
  snd=[None]
+ snd2=[None]
+ sa={}
+ def pl():
+  try:
+   t=open('ackq').read()
+  except OSError:
+   return []
+  return [x for x in t.split(chr(10)) if len(x)>2 and x[1]==':' and x[2:].isdigit()]
+ P=pl()
+ def pw():
+  f=open('ackq','w')
+  f.write(chr(10).join(P))
+  f.close()
+ def ad(m):
+  if m not in P:
+   P.append(m)
+   if len(P)>50:
+    P.pop(0)
+   pw()
+ def rm(m):
+  if m in P:
+   P.remove(m)
+   pw()
+  sa.pop(m,None)
+ def gw(i):
+  f=open('gopend','w')
+  f.write(i+','+''.join(g['st']))
+  f.close()
+ def gx():
+  try:
+   os.remove('gopend')
+  except OSError:
+   pass
+ try:
+  t=open('gopend').read().split(',')
+  if t[0].isdigit() and 'a:'+t[0] not in P and 'f:'+t[0] not in P:
+   ad(('a:' if t[1]!=''.join(g['st']) else 'f:')+t[0])
+   print('recover',P)
+  gx()
+ except OSError:
+  pass
  def hp(m):
-  p={'l':'/d/log'}.get(m)
-  if p is None:
-   p='/d/ack?id=%s&r=%d'%(m[2:],1 if m[0]=='a' else 0)
-  G(p).close()
+  G('/d/log').close()
  snd[0]=hp
+ def hp2(m):
+  r=G('/d/ack?id=%s&r=%d'%(m[2:],1 if m[0]=='a' else 0))
+  ok=r.status_code==200
+  r.close()
+  if ok:
+   rm(m)
+ snd2[0]=hp2
+ def sp():
+  n=time.ticks_ms()
+  for m in list(P):
+   if m not in sa or time.ticks_diff(n,sa[m])>20000:
+    snd2[0](m)
+    sa[m]=n
+    print('ack',m)
  def fl():
   c=g['last']
   if c!=st[0]:
    st[0]=c
    if pend[0]:
-    q.append('a:'+pend[0])
+    ad('a:'+pend[0])
     pend[0]=''
+    gx()
    else:
     q.append('l')
   f=g.get('fails',0)
   if f!=st[1]:
    st[1]=f
    if pend[0]:
-    q.append('f:'+pend[0])
+    ad('f:'+pend[0])
     pend[0]=''
+    gx()
   while q:
    snd[0](q[0])
    print('sent',q[0])
    q.pop(0)
+  sp()
  def cmd(t):
   if t[:2]=='GO':
    i=t[3:]
@@ -134,10 +189,16 @@ def run(g):
     time.sleep_ms(200)
    fl()
    if pend[0]:
-    q.append('f:'+pend[0])
+    ad('f:'+pend[0])
+    gx()
    lastid[0]=i
    pend[0]=i
+   if i.isdigit():
+    gw(i)
    g['req']=1
+  elif t[:2]=='k:':
+   rm('a:'+t[2:])
+   rm('f:'+t[2:])
   elif t[:2]=='RF':
    print('RF',t)
    while g['busy']:
@@ -154,7 +215,9 @@ def run(g):
   try:
    s=wo(h)
    print('ws up')
-   snd[0]=lambda m:ws_send(s,m)
+   snd[0]=lambda m:ws_send(s,'l')
+   snd2[0]=lambda m:ws_send(s,m)
+   sa.clear()
    sent=''
    hb=time.ticks_ms()
    rx=hb
@@ -180,6 +243,7 @@ def run(g):
   except Exception as e:
    print('ws',e)
   snd[0]=hp
+  snd2[0]=hp2
   try:
    s[0].close()
   except Exception:
