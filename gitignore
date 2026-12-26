@@ -1,0 +1,4 @@
+backup*.json
+vending-backup*.json
+*.bak
+.dev.vars
