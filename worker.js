@@ -49,6 +49,8 @@ async function init(env) {
     d.prepare("INSERT OR IGNORE INTO settings (k, v) VALUES ('to', '0')"),
     d.prepare("INSERT OR IGNORE INTO settings (k, v) VALUES ('alive', '0')"),
     d.prepare("INSERT OR IGNORE INTO settings (k, v) VALUES ('slow', '1')"),
+    d.prepare("INSERT OR IGNORE INTO settings (k, v) VALUES ('notice', '')"),
+    d.prepare("INSERT OR IGNORE INTO settings (k, v) VALUES ('noticeon', '0')"),
     d.prepare("INSERT OR IGNORE INTO settings (k, v) VALUES ('shop', '')"),
     d.prepare("INSERT OR IGNORE INTO settings (k, v) VALUES ('logo', '')"),
     d.prepare("INSERT OR IGNORE INTO settings (k, v) VALUES ('img', '')"),
@@ -242,6 +244,7 @@ async function route(req, env) {
     if (p === '/admin/api/state' && m === 'GET') return adminState(env);
     if (p === '/admin/api/customers' && m === 'GET') return adminCustomers(env, url);
     if (p === '/admin/api/ready' && m === 'GET') return adminReady(env);
+    if (p === '/admin/api/notice/preview' && m === 'POST') return json({ ok: true, html: cleanHtml(String((await body(req)).html || '').slice(0, 4000)) });
     if (p === '/admin/api/backup' && m === 'GET') return adminBackup(env);
     if (p === '/admin/api/restore' && m === 'POST') return adminRestore(req, env);
     if (p === '/admin/api/export' && m === 'GET') return adminExport(env, url.searchParams.get('what'));
@@ -281,7 +284,115 @@ async function publicStatus(env) {
   const now = Date.now();
   const online = (s.seen > 0 && now - s.seen < ONLINE_MS) || (await hubAlive(env));
   const soldout = s.stock.length > 0 && !s.stock.includes('1');
-  return { online, soldout, wa: await setting(env, 'wa'), open: (await setting(env, 'sales')) !== '0', shop: await setting(env, 'shop'), logo: await setting(env, 'logo'), img: await setting(env, 'img') };
+  return { online, soldout, wa: await setting(env, 'wa'), open: (await setting(env, 'sales')) !== '0', shop: await setting(env, 'shop'), logo: await setting(env, 'logo'), img: await setting(env, 'img'), notice: (await setting(env, 'noticeon')) === '1' ? cleanHtml(await setting(env, 'notice')) : '' };
+}
+
+
+// ---------- notice board: HTML sanitizer (allow-list; no scripts) ----------
+const NT_TAGS = {
+  div: ['style'], span: ['style'], p: ['style'], br: [], hr: ['style'], b: ['style'], strong: ['style'], i: ['style'], em: ['style'], u: ['style'], s: ['style'], small: ['style'],
+  h2: ['style'], h3: ['style'], h4: ['style'], ul: ['style'], ol: ['style'], li: ['style'], center: [],
+  a: ['href', 'style'], img: ['src', 'alt', 'width', 'height', 'style'],
+};
+const NT_VOID = new Set(['br', 'hr', 'img']);
+const NT_DROP = new Set(['script', 'style', 'iframe', 'object', 'embed', 'svg', 'math', 'template', 'noscript', 'textarea', 'title', 'head', 'xmp', 'plaintext', 'select', 'button', 'form', 'frame', 'frameset', 'applet', 'audio', 'video', 'canvas', 'link', 'meta', 'base']);
+const NT_PROPS = new Set(['color', 'background', 'background-color', 'font-size', 'font-weight', 'font-style', 'text-align', 'text-decoration', 'line-height', 'letter-spacing', 'padding', 'padding-top', 'padding-bottom', 'padding-left', 'padding-right', 'margin', 'margin-top', 'margin-bottom', 'margin-left', 'margin-right', 'border', 'border-top', 'border-bottom', 'border-left', 'border-right', 'border-radius', 'border-color', 'border-width', 'border-style', 'width', 'max-width']);
+const escT = (x) => x.replace(/&(?!#?[a-zA-Z0-9]{1,10};)/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const escA = (x) => x.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/'/g, '&#39;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+function cleanStyle(v) {
+  const out = [];
+  for (const part of String(v).split(';')) {
+    const k = part.indexOf(':');
+    if (k < 1) continue;
+    const prop = part.slice(0, k).trim().toLowerCase();
+    const val = part.slice(k + 1).trim();
+    if (!NT_PROPS.has(prop) || !val || val.length > 100) continue;
+    if (!/^[\w\s#%.,()+\-!]*$/.test(val)) continue;
+    if (/url|expression|javascript|import|var\(|attr\(|env\(|image|calc|behavior|binding/i.test(val)) continue;
+    out.push(prop + ':' + val);
+  }
+  return out.join(';');
+}
+function cleanHtml(src) {
+  src = String(src || '').slice(0, 8000);
+  const n = src.length;
+  const tagRe = /<(\/?)([a-zA-Z][a-zA-Z0-9]*)((?:[^>"']|"[^"]*"|'[^']*')*)>/y;
+  const attrRe = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  const stack = [];
+  let out = '';
+  let i = 0;
+  while (i < n) {
+    const lt = src.indexOf('<', i);
+    if (lt < 0) {
+      out += escT(src.slice(i));
+      break;
+    }
+    out += escT(src.slice(i, lt));
+    if (src.startsWith('<!--', lt)) {
+      const e = src.indexOf('-->', lt + 4);
+      i = e < 0 ? n : e + 3;
+      continue;
+    }
+    tagRe.lastIndex = lt;
+    const m = tagRe.exec(src);
+    if (!m) {
+      out += '&lt;';
+      i = lt + 1;
+      continue;
+    }
+    i = lt + m[0].length;
+    const close = m[1] === '/';
+    const name = m[2].toLowerCase();
+    if (NT_DROP.has(name)) {
+      if (!close) {
+        const mm = new RegExp('</' + name + '\\s*>', 'i').exec(src.slice(i));
+        i = mm ? i + mm.index + mm[0].length : n;
+      }
+      continue;
+    }
+    if (!Object.prototype.hasOwnProperty.call(NT_TAGS, name)) continue;
+    if (close) {
+      const k = stack.lastIndexOf(name);
+      if (k < 0) continue;
+      while (stack.length > k) out += '</' + stack.pop() + '>';
+      continue;
+    }
+    if (stack.length >= 30 && !NT_VOID.has(name)) continue;
+    const allow = NT_TAGS[name];
+    const seen = new Set();
+    let at = '';
+    let am;
+    attrRe.lastIndex = 0;
+    while ((am = attrRe.exec(m[3])) !== null) {
+      const an = am[1].toLowerCase();
+      if (!allow.includes(an) || seen.has(an)) continue;
+      const av = am[2] !== undefined ? am[2] : am[3] !== undefined ? am[3] : am[4] !== undefined ? am[4] : '';
+      const t = av.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+      if (an === 'href') {
+        if (!/^(https:\/\/|tel:\+?[\d-]{5,20}$)/i.test(t) || t.length > 500 || t.includes('\\')) continue;
+        at += ' href="' + escA(t) + '"';
+      } else if (an === 'src') {
+        if (!/^https:\/\//i.test(t) || t.length > 500 || t.includes('\\')) continue;
+        at += ' src="' + escA(t) + '"';
+      } else if (an === 'alt') {
+        at += ' alt="' + escA(t.slice(0, 100)) + '"';
+      } else if (an === 'width' || an === 'height') {
+        if (!/^\d{1,4}%?$/.test(t)) continue;
+        at += ' ' + an + '="' + t + '"';
+      } else if (an === 'style') {
+        const cs = cleanStyle(t);
+        if (!cs) continue;
+        at += ' style="' + escA(cs) + '"';
+      }
+      seen.add(an);
+    }
+    if (name === 'a') at += ' target="_blank" rel="noopener noreferrer"';
+    if (name === 'img') at += ' loading="lazy"';
+    out += '<' + name + at + '>';
+    if (!NT_VOID.has(name)) stack.push(name);
+  }
+  while (stack.length) out += '</' + stack.pop() + '>';
+  return out.slice(0, 12000);
 }
 
 // ---------- tokens ----------
@@ -347,7 +458,24 @@ async function apiToken(req, env) {
   const g = await tokenGate(req, env, tok);
   if (g.err) return g.err;
   const left = g.c.lim - g.c.used - (await pendingOf(env, g.c.id, Date.now()));
-  return json({ ok: true, name: g.c.name, left: Math.max(0, left), price: Number(await setting(env, 'price')) });
+  const d = env.DB;
+  const r = await d.batch([
+    d.prepare("SELECT COALESCE(SUM(price),0) AS cost FROM orders WHERE cust_id=?1 AND state='done'").bind(g.c.id),
+    d.prepare('SELECT COALESCE(SUM(amount),0) AS paid FROM pay WHERE cust_id=?1').bind(g.c.id),
+    d.prepare("SELECT ts, state FROM orders WHERE cust_id=?1 AND state IN ('done','refund') ORDER BY ts DESC LIMIT 30").bind(g.c.id),
+  ]);
+  return json({
+    ok: true,
+    name: g.c.name,
+    left: Math.max(0, left),
+    price: Number(await setting(env, 'price')),
+    lim: g.c.lim,
+    used: g.c.used,
+    type: g.c.type,
+    cost: r[0].results[0].cost,
+    paid: r[1].results[0].paid,
+    hist: r[2].results.map((o) => ({ ts: o.ts, s: o.state })),
+  });
 }
 async function pushTok(req, env) {
   if ((await setting(env, 'sales')) === '0') return json(CLOSED, 503);
@@ -531,6 +659,8 @@ async function adminState(env) {
     price: Number(await setting(env, 'price')),
     sales: (await setting(env, 'sales')) !== '0',
     tg: !!(env.TG_TOKEN && env.TG_CHAT),
+    notice: await setting(env, 'notice'),
+    noticeon: (await setting(env, 'noticeon')) === '1',
     shop: await setting(env, 'shop'),
     logo: await setting(env, 'logo'),
     img: await setting(env, 'img'),
@@ -885,6 +1015,15 @@ async function adminSettings(req, env) {
       await d.prepare('UPDATE settings SET v=?1 WHERE k=?2').bind(v, k).run();
     }
   }
+  if (b.notice !== undefined) {
+    const v = String(b.notice);
+    if (v.length > 4000) return bad('নোটিশ ৪০০০ অক্ষরের বেশি');
+    await d.prepare("UPDATE settings SET v=?1 WHERE k='notice'").bind(cleanHtml(v)).run();
+  }
+  if (b.noticeon !== undefined) {
+    if (typeof b.noticeon !== 'boolean') return bad('ভুল মান');
+    await d.prepare("UPDATE settings SET v=?1 WHERE k='noticeon'").bind(b.noticeon ? '1' : '0').run();
+  }
   if (b.slow !== undefined) {
     const l = Number(b.slow);
     if (!Number.isInteger(l) || l < 0 || l > 40) return bad('সংখ্যা ঠিক নয়');
@@ -934,49 +1073,136 @@ function toast(t){if(window.Swal)Swal.fire({toast:true,position:'top',text:Strin
 function ask(t,yes){if(window.Swal)Swal.fire({text:String(t),icon:'question',showCancelButton:true,confirmButtonText:'হ্যাঁ',cancelButtonText:'না'}).then(function(r){if(r.isConfirmed)yes()});else if(window.__cf(t))yes()}
 window.__al=window.alert.bind(window);window.__cf=window.confirm.bind(window);window.alert=function(t){note(t)};
 `;
-const PUBLIC = `<!doctype html><title>ভেন্ডিং মেশিন</title>${STYLE}${SWAL}
-<h2>ভেন্ডিং মেশিন</h2>
-<div class=c id=a style="text-align:center">
-<p>প্যাকেট নিতে আপনার ৬ সংখ্যার টোকেন দিন</p>
-<input id=t inputmode=numeric maxlength=6 placeholder="টোকেন" style="text-align:center;letter-spacing:6px;width:60%">
-<br><label class=s><input id=rm type=checkbox style="width:auto"> এই ফোনে টোকেন মনে রাখুন</label>
-<br><button id=fg class="g sm" style="display:none">মুছে ফেলুন</button>
-<br><button id=go>দেখুন</button>
+const PUBLIC = `<!doctype html><html lang="bn"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>বাদামের প্যাকেট</title>
+<link href="https://fonts.googleapis.com/css2?family=Hind+Siliguri:wght@400;500;600;700&family=Noto+Serif+Bengali:wght@500;700&display=swap" rel="stylesheet">
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#2a1b14;color:#f6ebd9;font-family:'Hind Siliguri',sans-serif;font-size:18px}
+.w{max-width:460px;margin:0 auto;padding:26px 22px 44px;display:flex;flex-direction:column;gap:18px}
+.hd{font-family:'Noto Serif Bengali',serif}
+#top{display:flex;flex-direction:column;align-items:center;gap:8px;text-align:center}
+#lg{width:64px;height:64px;border-radius:50%;background:#3d2a1e;border:1px solid #e8b54d;display:flex;align-items:center;justify-content:center;overflow:hidden;font-size:28px;color:#e8b54d}
+#lg img{width:100%;height:100%;object-fit:cover}
+#sn{font-size:28px;font-weight:700;line-height:1.2}
+#sub{font-size:15px;color:#d9c3a1;letter-spacing:1px}
+#nt{display:none;border-top:1px solid #e8b54d;border-bottom:1px solid #e8b54d;padding:10px 4px;font-size:16px;line-height:1.5;text-align:center}
+#nt a{color:#e8b54d}
+#nt img{max-width:100%;height:auto}
+#pi{display:none;width:100%;max-height:200px;object-fit:cover;border-radius:14px}
+.lab{font-size:19px;font-weight:500;color:#e8b54d;margin-bottom:10px}
+.cells{display:flex;gap:8px;justify-content:center}
+.cell{width:46px;height:58px;border:2px solid #e8b54d;border-radius:8px;background:#3d2a1e;color:#f6ebd9;font-family:inherit;font-size:28px;font-weight:600;text-align:center;padding:0}
+.cell:focus{outline:3px solid #f6d58a}
+.row1{display:flex;align-items:center;gap:10px;min-height:44px;color:#d9c3a1;font-size:16px;margin-top:6px}
+.row1 input{width:22px;height:22px;accent-color:#e8b54d}
+.btn{width:100%;height:64px;border:0;border-radius:12px;background:#e8b54d;color:#2a1b14;font-family:inherit;font-size:24px;font-weight:700}
+.btn:disabled{background:#a28a52}
+.lk{background:none;border:0;color:#e8b54d;font-family:inherit;font-size:16px;min-height:44px;text-decoration:underline;padding:0 6px}
+.bar{display:flex;justify-content:space-between;align-items:center;font-size:16px;gap:8px}
+.bar a{color:#e8b54d;min-height:44px;display:flex;align-items:center}
+.chip{border:1px solid #9bd37a;color:#b9e69c;border-radius:999px;padding:3px 12px;font-size:15px;white-space:nowrap}
+.chip.bad{border-color:#f0a08a;color:#ffc4b3}
+.card{background:#3d2a1e;border:1px solid #5a4030;border-radius:14px;padding:14px 18px}
+.card h3{margin:0 0 4px;font-size:17px;font-weight:500;color:#e8b54d;font-family:'Noto Serif Bengali',serif}
+.r2{display:flex;justify-content:space-between;gap:8px;padding:8px 0;border-top:1px solid #5a4030;font-size:16px}
+.r2:first-of-type{border-top:0}
+#m{margin:0;text-align:center;min-height:0}
+</style>${SWAL}</head><body><div class="w">
+<div id="top"><div id="lg">ব</div><div id="sn" class="hd">বাদামের প্যাকেট</div><div id="sub"></div></div>
+<div id="nt"></div>
+<img id="pi" alt="">
+<div id="a">
+<div class="lab hd">আপনার ৬ অঙ্কের টোকেন দিন</div>
+<div class="cells">
+<input class="cell" id="c0" inputmode="numeric" autocomplete="off" aria-label="টোকেনের ১ম অঙ্ক">
+<input class="cell" id="c1" inputmode="numeric" autocomplete="off" aria-label="টোকেনের ২য় অঙ্ক">
+<input class="cell" id="c2" inputmode="numeric" autocomplete="off" aria-label="টোকেনের ৩য় অঙ্ক">
+<input class="cell" id="c3" inputmode="numeric" autocomplete="off" aria-label="টোকেনের ৪র্থ অঙ্ক">
+<input class="cell" id="c4" inputmode="numeric" autocomplete="off" aria-label="টোকেনের ৫ম অঙ্ক">
+<input class="cell" id="c5" inputmode="numeric" autocomplete="off" aria-label="টোকেনের ৬ষ্ঠ অঙ্ক">
 </div>
-<div class=c id=b style="text-align:center;display:none">
-<p id=who></p><p id=left style="font-size:24px"></p>
-<button id=get>প্যাকেট নিন (১টি)</button>
+<label class="row1"><input id="rm" type="checkbox"> এই ফোনে টোকেন মনে রাখুন</label>
+<div style="text-align:center"><button id="fg" class="lk" style="display:none">মুছে ফেলুন</button></div>
+<button id="go" class="btn" style="margin-top:12px">দেখুন</button>
 </div>
-<p id=m></p>
-<p><a id=wa class=w style="display:inline-block;padding:12px 18px;border-radius:12px;color:#fff;text-decoration:none;background:#25d366" href="#">হোয়াটসঅ্যাপে টোকেন চান</a></p>
-<p class=s id=ms></p>
+<div id="b" style="display:none;flex-direction:column;gap:16px">
+<div id="who" class="hd" style="font-size:23px;font-weight:500;color:#e8b54d"></div>
+<div class="card" style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+<div><div style="font-size:16px;color:#d9c3a1">আপনার বাকি প্যাকেট</div><div id="left" class="hd" style="font-size:52px;font-weight:700;line-height:1.1;color:#e8b54d"></div></div>
+<div id="inf" style="text-align:right;font-size:15px;color:#d9c3a1;line-height:1.5"></div>
+</div>
+<button id="get" class="btn" style="height:72px;font-size:26px">প্যাকেট নিন (১টি)</button>
+<div class="card"><h3>আপনার হিসাব</h3><div id="hs"></div></div>
+<div class="card"><h3>কবে কয়টি নিয়েছেন</h3><div id="hh"></div></div>
+<div style="text-align:center"><button id="out" class="lk">অন্য টোকেন দিন</button></div>
+</div>
+<p id="m"></p>
+<div class="bar"><a id="wa" href="#">হোয়াটসঅ্যাপে টোকেন চান</a><span id="ms" class="chip" style="display:none"></span></div>
+</div>
 <script>
 ${SWJS}
-var T='',L='প্যাকেট নিন (১টি)',m=document.getElementById('m');
+function $(i){return document.getElementById(i)}
+var T='',L='প্যাকেট নিন (১টি)',m=$('m'),RT=null;
+var BN='০১২৩৪৫৬৭৮৯';
+function bn(x){return String(x).replace(/[0-9]/g,function(d){return BN.charAt(Number(d))})}
+function dg(s){var o='';s=String(s);for(var i=0;i<s.length;i++){var c=s.charAt(i),k=BN.indexOf(c);if(k>=0)c=String(k);if(c>='0'&&c<='9')o+=c}return o}
+var cells=[];for(var q=0;q<6;q++)cells.push($('c'+q));
+function getT(){return cells.map(function(c){return c.value}).join('')}
+function setT(v){v=dg(v).slice(0,6);cells.forEach(function(c,i){c.value=v.charAt(i)||''})}
+function fillFrom(i,v){for(var k=0;k<v.length&&i+k<6;k++)cells[i+k].value=v.charAt(k);cells[Math.min(5,i+v.length)].focus()}
+cells.forEach(function(c,i){
+ c.oninput=function(){var v=dg(c.value);if(v.length>1){fillFrom(i,v);return}c.value=v;if(v&&i<5)cells[i+1].focus()};
+ c.onkeydown=function(e){if(e.key=='Backspace'&&!c.value&&i>0){cells[i-1].focus();cells[i-1].value=''}else if(e.key=='Enter')$('go').click()};
+ c.onpaste=function(e){var t=(e.clipboardData||window.clipboardData).getData('text');e.preventDefault();fillFrom(i,dg(t))};
+ c.onfocus=function(){try{c.select()}catch(x){}}});
 function sv(){try{return localStorage.getItem('vt')||''}catch(e){return ''}}
 function ss(v){try{if(v)localStorage.setItem('vt',v);else localStorage.removeItem('vt')}catch(e){}}
-(function(){var v=sv();if(v){document.getElementById('t').value=v;document.getElementById('rm').checked=true;document.getElementById('fg').style.display='inline-block'}})();
-document.getElementById('fg').onclick=function(){ss('');document.getElementById('t').value='';document.getElementById('rm').checked=false;document.getElementById('fg').style.display='none';toast('মুছে ফেলা হয়েছে')};
-function $(i){return document.getElementById(i)}
+(function(){var v=sv();if(v){setT(v);$('rm').checked=true;$('fg').style.display='inline-block'}})();
+$('fg').onclick=function(){ss('');setT('');$('rm').checked=false;$('fg').style.display='none';toast('মুছে ফেলা হয়েছে')};
 function post(u,d,cb){fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)}).then(function(r){return r.json()}).then(cb).catch(function(){note('সংযোগ সমস্যা, আবার চেষ্টা করুন','error');$('go').disabled=false;$('get').disabled=false})}
+function setImg(url,ok){var im=new Image();im.onload=function(){ok(im)};im.alt='';im.src=url}
 fetch('/api/status').then(function(r){return r.json()}).then(function(j){
- if(!j.online)$('ms').textContent='মেশিন এখন সংযুক্ত নেই';else if(j.soldout)$('ms').textContent='প্যাকেট শেষ';
+ var nm=j.shop||'বাদামের প্যাকেট';$('sn').textContent=nm;document.title=nm;
+ if(j.shop)$('sub').textContent='বাদামের প্যাকেট';
+ $('lg').textContent=nm.charAt(0);
+ if(j.logo)setImg(j.logo,function(im){$('lg').textContent='';$('lg').appendChild(im)});
+ if(j.img){var p=$('pi');p.onload=function(){p.style.display='block'};p.src=j.img}
+ if(j.notice){$('nt').innerHTML=j.notice;$('nt').style.display='block'}
+ var ms=$('ms');ms.style.display='inline-block';
+ if(!j.open){ms.textContent='● বিক্রি বন্ধ';ms.className='chip bad'}
+ else if(!j.online){ms.textContent='● মেশিন বন্ধ';ms.className='chip bad'}
+ else if(j.soldout){ms.textContent='● প্যাকেট শেষ';ms.className='chip bad'}
+ else{ms.textContent='● মেশিন চালু';ms.className='chip'}
  $('wa').href='https://wa.me/'+j.wa+'?text='+encodeURIComponent('আসসালামু আলাইকুম, আমি ভেন্ডিং মেশিন থেকে প্যাকেট নিতে চাই। আমাকে একটি টোকেন দিন।')}).catch(function(){});
 function p2(x){return (x<10?'0':'')+x}
-function fmt(s){s=Math.max(0,Math.ceil(s));var h=Math.floor(s/3600),m=Math.floor((s%3600)/60);return (h>0?h+':':'')+p2(m)+':'+p2(s%60)}
+function fmt(s){s=Math.max(0,Math.ceil(s));var h=Math.floor(s/3600),mm=Math.floor((s%3600)/60);return bn((h>0?h+':':'')+p2(mm)+':'+p2(s%60))}
 var CI={};
 function cd(n,b,lab,key){var end=Date.now()+n*1000;if(key){try{localStorage.setItem(key,String(end))}catch(e){}}b.disabled=true;if(CI[b.id])clearInterval(CI[b.id]);
  function tick(){var r=(end-Date.now())/1000;if(r<=0){clearInterval(CI[b.id]);b.disabled=false;b.textContent=lab;if(key){try{localStorage.removeItem(key)}catch(e){}}}else b.textContent=lab+' ('+fmt(r)+')'}
  tick();CI[b.id]=setInterval(tick,500)}
 (function(){try{var e=Number(localStorage.getItem('vl')||0);if(e>Date.now())cd((e-Date.now())/1000,$('go'),'দেখুন','vl');else localStorage.removeItem('vl')}catch(x){}})();
-function show(j){$('a').style.display='none';$('b').style.display='block';$('who').textContent=j.name?('স্বাগতম, '+j.name):'স্বাগতম';$('left').textContent='আপনার বাকি প্যাকেট: '+j.left+(j.price?' (প্রতিটি '+j.price+' টাকা)':'');$('get').style.display=j.left>0?'inline-block':'none'}
-$('go').onclick=function(){T=$('t').value.trim();m.textContent='';$('go').disabled=true;
+var MN=['জানুয়ারি','ফেব্রুয়ারি','মার্চ','এপ্রিল','মে','জুন','জুলাই','আগস্ট','সেপ্টেম্বর','অক্টোবর','নভেম্বর','ডিসেম্বর'];
+function dt(ts){try{var p={};new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Dhaka',day:'numeric',month:'numeric',hour:'numeric',minute:'numeric',hour12:false}).formatToParts(new Date(ts)).forEach(function(x){p[x.type]=x.value});var h=Number(p.hour)%24;var per=h<5?'রাত':h<12?'সকাল':h<15?'দুপুর':h<18?'বিকাল':h<20?'সন্ধ্যা':'রাত';return bn(Number(p.day))+' '+MN[Number(p.month)-1]+', '+per+' '+bn(h%12||12)+':'+bn(p2(Number(p.minute)))}catch(e){return bn(new Date(ts).toLocaleString())}}
+function esc(x){return String(x).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
+function show(j){$('a').style.display='none';$('b').style.display='flex';
+ $('who').textContent=j.name?('স্বাগতম, '+j.name):'স্বাগতম';
+ $('left').textContent=bn(j.left)+'টি';
+ $('inf').innerHTML=(j.price?'প্রতিটি ৳'+bn(j.price)+'<br>':'')+'মোট সীমা '+bn(j.lim)+'টি';
+ $('get').style.display=j.left>0?'block':'none';
+ var d=j.cost-j.paid,h='<div class="r2"><span>নিয়েছেন</span><b>'+bn(j.used)+'টি (৳'+bn(j.cost)+')</b></div><div class="r2"><span>জমা দিয়েছেন</span><b>৳'+bn(j.paid)+'</b></div>';
+ if(d>0)h+='<div class="r2"><span>বাকি আছে</span><b style="color:#ffc4b3">৳'+bn(d)+'</b></div>';else if(d<0)h+='<div class="r2"><span>অগ্রিম আছে</span><b style="color:#b9e69c">৳'+bn(-d)+'</b></div>';else h+='<div class="r2"><span>হিসাব</span><b>সমান</b></div>';
+ $('hs').innerHTML=h;
+ var x='';j.hist.forEach(function(o){x+='<div class="r2"><span>'+esc(dt(o.ts))+'</span><b>'+(o.s=='done'?'১টি':'ফেরত')+'</b></div>'});
+ $('hh').innerHTML=x||'<div class="r2"><span>এখনো নেননি</span></div>'}
+$('out').onclick=function(){$('b').style.display='none';$('a').style.display='block';T='';m.textContent=''};
+$('go').onclick=function(){T=getT();m.textContent='';if(T.length!=6){note('পুরো ৬ অঙ্কের টোকেন দিন','info');return}$('go').disabled=true;
  post('/api/token',{token:T},function(j){$('go').disabled=false;if(j.ok){if($('rm').checked){ss(T);$('fg').style.display='inline-block'}else ss('');show(j)}else{note(j.msg,j.closed?'info':'error');if(j.wait)cd(j.wait,$('go'),'দেখুন','vl')}})};
+function again(){post('/api/token',{token:T},function(j){if(j.ok)show(j)})}
 $('get').onclick=function(){$('get').disabled=true;m.textContent='পাঠানো হচ্ছে...';
- post('/api/push',{token:T},function(j){m.textContent='';if(j.ok)toast(j.msg);else note(j.msg,j.wait&&j.ok===false&&j.msg.indexOf('অপেক্ষা')>=0?'info':'error');if(j.left!==undefined)$('left').textContent='আপনার বাকি প্যাকেট: '+j.left;
+ post('/api/push',{token:T},function(j){m.textContent='';if(j.ok){toast(j.msg);clearTimeout(RT);RT=setTimeout(again,9000)}else note(j.msg,j.wait&&j.ok===false&&j.msg.indexOf('অপেক্ষা')>=0?'info':'error');if(j.left!==undefined)$('left').textContent=bn(j.left)+'টি';
   if(j.left===0)$('get').style.display='none';
   if(j.wait)cd(j.wait,$('get'),L);else $('get').disabled=false})};
-</script>`;
+</script></body></html>`;
 
 const LOGIN = () =>
   '<!doctype html><title>অ্যাডমিন</title>' + STYLE +
@@ -1046,6 +1272,13 @@ const ADMIN = `<!doctype html><title>অ্যাডমিন</title>${STYLE}${S
 লোগোর লিংক (https://...)<input id=lg inputmode=url><img id=lgp class=pv alt="">
 প্যাকেটের ছবির লিংক (https://...)<input id=im inputmode=url><img id=imp class=pv alt="">
 <button id=sd>সেভ</button></div>
+<div class=c><b>নোটিশ বোর্ড</b> (পাবলিক পেজে দেখায়)<br>
+<label><input id=non type=checkbox style="width:auto"> চালু</label>
+<textarea id=nh rows=7 placeholder="এখানে HTML লিখুন" style="width:100%;font-size:15px;font-family:monospace"></textarea>
+<button class="g sm" data-nt=0>নমুনা ১: ঘোষণা</button><button class="g sm" data-nt=1>নমুনা ২: অফার</button><button class="g sm" data-nt=2>নমুনা ৩: ছবিসহ</button><br>
+<button id=npv class=g>প্রিভিউ</button><button id=nsv>সেভ</button>
+<div id=npr style="display:none;background:#2a1b14;color:#f6ebd9;padding:12px;border-radius:10px;margin-top:8px;text-align:center"></div>
+<span class=s>চলে: div span p br hr b strong i em u s small h2-h4 ul ol li center a img এবং রং, ফন্টের আকার, ফাঁক, বর্ডার। লিংক ও ছবি শুধু https://। স্ক্রিপ্ট ও বাকি সব বাদ যায়।</span></div>
 <div class=c><b>সতর্কতা</b><br>তৈরি টোকেন কমে গেলে (এই সংখ্যা বা কম হলে)<input id=lw2 type=number inputmode=numeric><button id=sl>সেভ</button><br>
 স্টক কমে এলে টেলিগ্রাম বার্তা (এতগুলো স্লট বা কম থাকলে, ০ = বন্ধ)<input id=sk type=number inputmode=numeric><button id=ss>সেভ</button><br>
 <span id=tgs class=s></span> <button id=tgt class="g sm">টেলিগ্রাম পরীক্ষা</button></div>
@@ -1072,7 +1305,7 @@ function ld(force){api('/admin/api/state',null,function(j){var h='<b>স্ট�
  h+='<br>';
  h+='<b>আজকের বিক্রি:</b> '+(j.today.remote+j.today.local-j.today.refund)+' (দূর '+j.today.remote+', লোকাল '+j.today.local+(j.today.refund?', ফেরত '+j.today.refund:'')+')<br><br><b>শেষ ঘটনা</b><br>';
  j.log.forEach(function(x){h+=esc(fd(x.ts))+' — '+esc(K[x.kind]||x.kind)+(x.info?' ('+esc(x.info)+')':'')+'<br>'});
- $('s').innerHTML=h;TG=j.tg;$('tgs').textContent=j.tg?'টেলিগ্রাম: সেট আছে':'টেলিগ্রাম: সেট নেই';Array.prototype.forEach.call($('s').querySelectorAll('button[data-rm]'),function(b){b.onclick=function(){var k=b.getAttribute('data-rm');ask('মোটর '+k+' রিফিল করা হয়েছে বলে চিহ্নিত করবেন? (বাস্তবে প্যাকেট ভরার পর চাপুন)',function(){fetch('/admin/api/refill?m='+k,{method:'POST'}).then(function(r){return r.json()}).then(function(x){if(x.ok){toast(x.msg);setTimeout(ld,12000)}else note(x.msg,'error')}).catch(function(){note('সংযোগ সমস্যা','error')})})}});SALES=j.sales;$('sw2').textContent='বিক্রি: '+(j.sales?'চালু':'বন্ধ');$('sw2').className=j.sales?'g':'r';if(!FS||force===true){FS=true;$('pr').value=j.price;$('wn').value=j.wa;$('lw2').value=j.low;$('sn').value=j.shop;$('lg').value=j.logo;$('im').value=j.img;$('sk').value=j.slow;pv('lg','lgp');pv('im','imp')}
+ $('s').innerHTML=h;TG=j.tg;$('tgs').textContent=j.tg?'টেলিগ্রাম: সেট আছে':'টেলিগ্রাম: সেট নেই';Array.prototype.forEach.call($('s').querySelectorAll('button[data-rm]'),function(b){b.onclick=function(){var k=b.getAttribute('data-rm');ask('মোটর '+k+' রিফিল করা হয়েছে বলে চিহ্নিত করবেন? (বাস্তবে প্যাকেট ভরার পর চাপুন)',function(){fetch('/admin/api/refill?m='+k,{method:'POST'}).then(function(r){return r.json()}).then(function(x){if(x.ok){toast(x.msg);setTimeout(ld,12000)}else note(x.msg,'error')}).catch(function(){note('সংযোগ সমস্যা','error')})})}});SALES=j.sales;$('sw2').textContent='বিক্রি: '+(j.sales?'চালু':'বন্ধ');$('sw2').className=j.sales?'g':'r';if(!FS||force===true){FS=true;$('pr').value=j.price;$('wn').value=j.wa;$('lw2').value=j.low;$('sn').value=j.shop;$('lg').value=j.logo;$('im').value=j.img;$('sk').value=j.slow;$('nh').value=j.notice;$('non').checked=j.noticeon;pv('lg','lgp');pv('im','imp')}
  var w=$('lw');if(j.ready<=j.low){w.style.display='block';w.textContent='সতর্কতা: তৈরি টোকেন মাত্র '+j.ready+'টি আছে, আরও বানান'}else w.style.display='none'})}
 var CV='dues',CO=0,QT=null;
 function lc(more){if(more!==true)CO=0;var q=$('qs').value.trim();
@@ -1148,6 +1381,11 @@ $('nc').onclick=function(){api('/admin/api/c/new',{type:$('nt').value,name:$('nn
 $('sp').onclick=function(){api('/admin/api/settings',{price:Number($('pr').value)},function(j){if(j.ok)toast('সেভ হয়েছে');else note(j.msg,'error')})};
 $('sd').onclick=function(){api('/admin/api/settings',{shop:$('sn').value,logo:$('lg').value,img:$('im').value},function(j){if(j.ok)toast('সেভ হয়েছে');else note(j.msg,'error')})};
 $('ss').onclick=function(){api('/admin/api/settings',{slow:Number($('sk').value)},function(j){if(j.ok)toast('সেভ হয়েছে');else note(j.msg,'error')})};
+var NTP=['<div style="border:1px solid #e8b54d;border-radius:10px;padding:10px;text-align:center"><b style="color:#e8b54d;font-size:20px">[শিরোনাম]</b><br>[এখানে আপনার ঘোষণা লিখুন]</div>','<div style="background:#e8b54d;color:#2a1b14;border-radius:10px;padding:12px;text-align:center"><b style="font-size:22px">[অফারের নাম]</b><br>[বিস্তারিত]<br><a href="https://wa.me/8801XXXXXXXXX" style="color:#2a1b14;font-weight:700">হোয়াটসঅ্যাপে জানান</a></div>','<div style="text-align:center"><img src="https://example.com/photo.jpg" alt="ছবি" width="300"><br><span style="font-size:18px">[ছবির নিচের লেখা]</span></div>'];
+Array.prototype.forEach.call(document.querySelectorAll('button[data-nt]'),function(b){b.onclick=function(){$('nh').value=NTP[Number(b.getAttribute('data-nt'))];npv()}});
+function npv(){api('/admin/api/notice/preview',{html:$('nh').value},function(j){var p=$('npr');if(j.ok){p.innerHTML=j.html||'(ফাঁকা)';p.style.display='block'}else note(j.msg,'error')})}
+$('npv').onclick=npv;
+$('nsv').onclick=function(){api('/admin/api/settings',{notice:$('nh').value,noticeon:$('non').checked},function(j){if(j.ok){toast('সেভ হয়েছে');npv()}else note(j.msg,'error')})};
 $('bk').onclick=function(){location.href='/admin/api/backup'};
 $('rs').onclick=function(){var f=$('rfl').files[0];if(!f){note('আগে ব্যাকআপ ফাইল বাছুন','error');return}
  ask('সতর্কতা: বর্তমান সব ক্রেতা, বিক্রি ও জমার তথ্য মুছে ব্যাকআপের তথ্য বসবে। চালিয়ে যাবেন?',function(){
