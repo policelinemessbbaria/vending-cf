@@ -143,7 +143,12 @@ export class Hub extends DurableObject {
         if (r0.meta.changes > 0) await tgWatch(this.env, v);
       }
     } else if (/^[af]:\d{1,12}$/.test(msg)) {
-      await recordAck(this.env, Number(msg.slice(2)), msg[0] === 'a');
+      const rr = await recordAck(this.env, Number(msg.slice(2)), msg[0] === 'a');
+      if (rr.ok) {
+        try {
+          ws.send('k:' + msg.slice(2));
+        } catch (e) {}
+      }
     } else if (msg === 'l') {
       await d.prepare("INSERT INTO log (ts, kind) VALUES (?1, 'local')").bind(Date.now()).run();
     }
