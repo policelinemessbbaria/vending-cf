@@ -42,6 +42,9 @@ async function init(env) {
     d.prepare('CREATE TABLE IF NOT EXISTS tfail (ip TEXT PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, until INTEGER NOT NULL DEFAULT 0, ts INTEGER NOT NULL DEFAULT 0)'),
     d.prepare("CREATE TABLE IF NOT EXISTS disc (id INTEGER PRIMARY KEY AUTOINCREMENT, cust_id INTEGER NOT NULL, ts INTEGER NOT NULL, amount INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '')"),
     d.prepare('CREATE INDEX IF NOT EXISTS disc_c ON disc (cust_id)'),
+    // ছাড়ওয়ালা দফা: প্যাকেট নম্বর (upto-n, upto]। used >= upto হলে সেই দফার ছাড় স্থায়ী।
+    d.prepare('CREATE TABLE IF NOT EXISTS lot (id INTEGER PRIMARY KEY AUTOINCREMENT, cust_id INTEGER NOT NULL, ts INTEGER NOT NULL, upto INTEGER NOT NULL, n INTEGER NOT NULL, amount INTEGER NOT NULL)'),
+    d.prepare('CREATE INDEX IF NOT EXISTS lot_c ON lot (cust_id)'),
     d.prepare('CREATE TABLE IF NOT EXISTS tbad (id INTEGER PRIMARY KEY AUTOINCREMENT, ip TEXT NOT NULL, ts INTEGER NOT NULL, bad INTEGER NOT NULL DEFAULT 0)'),
     d.prepare('CREATE INDEX IF NOT EXISTS tbad_ip ON tbad (ip, ts)'),
     d.prepare("INSERT OR IGNORE INTO settings (k, v) VALUES ('ck', ?1)").bind(hex(crypto.getRandomValues(new Uint8Array(32)))),
@@ -67,7 +70,50 @@ async function init(env) {
   try {
     await d.prepare('ALTER TABLE cust ADD COLUMN given_at INTEGER').run();
   } catch (e) {}
+  await migrateLots(d);
   ready = true;
+}
+
+// আগের তথ্য/পুরনো ব্যাকআপ থেকে দফা বের করা: শেষ বাতিলের পরের অগ্রিম জমা ও ছাড় (একই সময় = এক দফা), নতুন থেকে পুরনো
+function deriveLots(cust, pay, disc, price) {
+  const out = [];
+  if (!(price > 0)) return out;
+  for (const c of cust) {
+    const mine = (a) => a.filter((x) => x.cust_id === c.id);
+    const P = mine(pay), D = mine(disc);
+    const cut = Math.max(0, ...P.concat(D).filter((x) => x.amount < 0).map((x) => x.ts));
+    const ev = new Map();
+    const add = (x, isDisc) => {
+      const e = ev.get(x.ts) || { total: 0, disc: 0 };
+      e.total += x.amount;
+      if (isDisc) e.disc += x.amount;
+      ev.set(x.ts, e);
+    };
+    for (const x of P) if (x.ts > cut && x.amount > 0 && String(x.note).startsWith('অগ্রিম')) add(x, false);
+    for (const x of D) if (x.ts > cut && x.amount > 0) add(x, true);
+    let upto = c.lim;
+    for (const [ts, e] of [...ev].sort((a, b) => b[0] - a[0])) {
+      const n = Math.max(1, Math.round(e.total / price));
+      if (e.disc > 0 && upto > 0) out.push({ id: out.length + 1, cust_id: c.id, ts, upto, n, amount: e.disc });
+      upto -= n;
+    }
+  }
+  return out;
+}
+
+async function migrateLots(d) {
+  if (await d.prepare("SELECT 1 AS x FROM settings WHERE k='lotv'").first()) return;
+  const r = await d.batch([
+    d.prepare('SELECT id, lim FROM cust WHERE id IN (SELECT cust_id FROM disc)'),
+    d.prepare('SELECT cust_id, ts, amount, note FROM pay WHERE cust_id IN (SELECT cust_id FROM disc)'),
+    d.prepare('SELECT cust_id, ts, amount FROM disc'),
+    d.prepare("SELECT v FROM settings WHERE k='price'"),
+  ]);
+  const lots = deriveLots(r[0].results, r[1].results, r[2].results, Number(r[3].results[0]?.v));
+  await d.batch([
+    d.prepare("INSERT INTO lot (cust_id, ts, upto, n, amount) SELECT json_extract(value,'$.cust_id'), json_extract(value,'$.ts'), json_extract(value,'$.upto'), json_extract(value,'$.n'), json_extract(value,'$.amount') FROM json_each(?1) WHERE NOT EXISTS (SELECT 1 FROM settings WHERE k='lotv')").bind(JSON.stringify(lots)),
+    d.prepare("INSERT OR IGNORE INTO settings (k, v) VALUES ('lotv', '1')"),
+  ]);
 }
 
 // ---------- WebSocket hub (Durable Object); polling still works as fallback ----------
@@ -82,6 +128,14 @@ async function hubAlive(env) {
     return false;
   }
 }
+async function hubLast(env) {
+  try {
+    const h = hub(env);
+    return h ? await h.lastSeen() : 0;
+  } catch (e) {
+    return 0;
+  }
+}
 async function hubSend(env, m) {
   try {
     const h = hub(env);
@@ -89,6 +143,14 @@ async function hubSend(env, m) {
   } catch (e) {
     return false;
   }
+}
+
+// WebSocket-এ বোর্ড শেষ কখন সাড়া দিয়েছে (শুধু "কতক্ষণ বিচ্ছিন্ন" দেখানোর জন্য; অনলাইন কিনা এতে ঠিক হয় না)
+async function saveWsAt(env, t) {
+  if (!t) return;
+  try {
+    await env.DB.prepare("INSERT INTO settings (k, v) VALUES ('wsat', ?1) ON CONFLICT(k) DO UPDATE SET v=?1 WHERE CAST(v AS INTEGER) < CAST(?1 AS INTEGER)").bind(String(t)).run();
+  } catch (e) {}
 }
 
 export class Hub extends DurableObject {
@@ -106,24 +168,27 @@ export class Hub extends DurableObject {
     }
     this.ctx.acceptWebSocket(server);
     server.serializeAttachment({ t: Date.now() });
+    await saveWsAt(this.env, Date.now());
     return new Response(null, { status: 101, webSocket: client });
+  }
+  seenAt(w) {
+    let last = 0;
+    try {
+      const a = w.deserializeAttachment();
+      last = (a && a.t) || 0;
+    } catch (e) {}
+    try {
+      const ts = this.ctx.getWebSocketAutoResponseTimestamp(w);
+      if (ts) last = Math.max(last, ts.getTime());
+    } catch (e) {}
+    return last;
   }
   live() {
     const now = Date.now();
-    const out = [];
-    for (const w of this.ctx.getWebSockets()) {
-      let last = 0;
-      try {
-        const a = w.deserializeAttachment();
-        last = (a && a.t) || 0;
-      } catch (e) {}
-      try {
-        const ts = this.ctx.getWebSocketAutoResponseTimestamp(w);
-        if (ts) last = Math.max(last, ts.getTime());
-      } catch (e) {}
-      if (now - last < 40000) out.push(w);
-    }
-    return out;
+    return this.ctx.getWebSockets().filter((w) => now - this.seenAt(w) < 40000);
+  }
+  async lastSeen() {
+    return this.ctx.getWebSockets().reduce((m, w) => Math.max(m, this.seenAt(w)), 0);
   }
   async alive() {
     return this.live().length > 0;
@@ -141,6 +206,7 @@ export class Hub extends DurableObject {
   async webSocketMessage(ws, msg) {
     if (typeof msg !== 'string') return;
     const d = this.env.DB;
+    await saveWsAt(this.env, Date.now());
     if (msg.startsWith('s:')) {
       const v = msg.slice(2);
       if (/^[01]{1,40}$/.test(v)) {
@@ -159,11 +225,13 @@ export class Hub extends DurableObject {
     }
   }
   async webSocketClose(ws, code) {
+    await saveWsAt(this.env, this.seenAt(ws));
     try {
       ws.close(code >= 1000 && code < 5000 && code !== 1005 && code !== 1006 && code !== 1015 ? code : 1000, 'bye');
     } catch (e) {}
   }
   async webSocketError(ws) {
+    await saveWsAt(this.env, this.seenAt(ws));
     try {
       ws.close(1011, 'error');
     } catch (e) {}
@@ -549,6 +617,13 @@ async function tokenGate(req, env, tok, ctx) {
 }
 // বাতিল করলে ফেরত (kept = রেখে দেওয়া ছাড়)। বাতিল বোতাম, ক্রেতার পাতা ও অ্যাডমিন একই সূত্র।
 const refundOf = (paid, cost, kept = 0) => Math.max(0, paid - cost + kept);
+// সাধারণ বাতিল: স্থায়ী (শেষ হওয়া দফার) ছাড় থাকে, বাকি দফার ছাড় যায়। disc = বাতিলের পর যে ছাড় থাকবে।
+function voidCalc(paid, cost, disc, open) {
+  const perm = Math.max(0, disc - open);
+  const newDisc = Math.min(disc, Math.max(perm, cost - paid));
+  return { perm, refund: refundOf(paid, cost, perm), disc: newDisc, lose: disc - newDisc };
+}
+const OPEN_SQL = 'SELECT COALESCE(SUM(amount),0) AS dopen FROM lot WHERE cust_id=?1 AND upto>(SELECT used FROM cust WHERE id=?1)';
 async function pendingOf(env, cid, now) {
   const r = await env.DB.prepare("SELECT COUNT(*) AS n FROM orders WHERE cust_id=?1 AND state='sent' AND ts>?2").bind(cid, now - PEND_MS).first();
   return r.n;
@@ -569,7 +644,9 @@ async function apiToken(req, env, ctx) {
     d.prepare("SELECT ts, state FROM orders WHERE cust_id=?1 AND state IN ('done','refund') ORDER BY ts DESC LIMIT 30").bind(g.c.id),
     d.prepare('SELECT COALESCE(SUM(amount),0) AS disc FROM disc WHERE cust_id=?1').bind(g.c.id),
     d.prepare('SELECT COALESCE(-SUM(amount),0) AS back FROM pay WHERE cust_id=?1 AND amount<0').bind(g.c.id),
+    d.prepare(OPEN_SQL).bind(g.c.id),
   ]);
+  const vc = voidCalc(r[1].results[0].paid, r[0].results[0].cost, r[3].results[0].disc, r[5].results[0].dopen);
   const price = Number(await setting(env, 'price'));
   return json({
     ok: true,
@@ -577,7 +654,8 @@ async function apiToken(req, env, ctx) {
     left: Math.max(0, left),
     price,
     remain: Math.max(0, g.c.lim - g.c.used) * price,
-    refund: refundOf(r[1].results[0].paid, r[0].results[0].cost),
+    refund: vc.refund,
+    lose: vc.lose,
     lim: g.c.lim,
     used: g.c.used,
     type: g.c.type,
@@ -761,6 +839,9 @@ async function adminState(env) {
   ]);
   const s = r[0].results[0];
   const ws = await hubAlive(env);
+  // সংকেত বন্ধ হওয়া সংযোগ এখনো তালিকায় থাকলে তার শেষ সময়ও রেখে দিই
+  await saveWsAt(env, await hubLast(env));
+  const lastAt = Math.max(s.seen, Number(await setting(env, 'wsat')) || 0);
   const today = { remote: 0, local: 0, refund: 0 };
   for (const x of r[1].results) today[x.kind] = x.c;
   return json({
@@ -780,7 +861,7 @@ async function adminState(env) {
     ready: (await env.DB.prepare("SELECT COUNT(*) AS n FROM cust WHERE status='ready'").first()).n,
     low: Number(await setting(env, 'low')),
     wa: await setting(env, 'wa'),
-    age: s.seen ? Math.round((now - s.seen) / 1000) : null,
+    age: lastAt ? Math.max(0, Math.round((now - lastAt) / 1000)) : null,
     today,
     log: r[2].results,
   });
@@ -789,6 +870,7 @@ async function adminState(env) {
 const CUST_SQL =
   "SELECT c.id, c.token, c.name, c.phone, c.type, c.lim, c.used, c.status, c.created, " +
   "(SELECT COALESCE(SUM(price),0) FROM orders WHERE cust_id=c.id AND state='done') AS cost, " +
+  "(SELECT COALESCE(SUM(amount),0) FROM lot WHERE cust_id=c.id AND upto>c.used) AS dopen, " +
   "(SELECT COALESCE(SUM(amount),0) FROM pay WHERE cust_id=c.id) AS paid, " +
   "(SELECT COALESCE(SUM(amount),0) FROM disc WHERE cust_id=c.id) AS disc, " +
   "(SELECT COUNT(*) FROM orders WHERE cust_id=c.id AND state='sent' AND ts>?1) AS pend FROM cust c ";
@@ -837,7 +919,10 @@ async function adminCustomer(env, id) {
   if (!r[0].results.length) return json({ ok: false, msg: 'ক্রেতা নেই' }, 404);
   const c = r[0].results[0];
   c.remain = Math.max(0, c.lim - c.used) * (Number(await setting(env, 'price')) || 0);
-  c.refund = refundOf(c.paid, c.cost);
+  const vc = voidCalc(c.paid, c.cost, c.disc, c.dopen);
+  c.refund = vc.refund;
+  c.lose = vc.lose;
+  c.perm = vc.perm;
   return json({ ok: true, c, orders: r[1].results, pays: r[2].results, discs: r[3].results });
 }
 function randTok() {
@@ -889,7 +974,10 @@ async function adminCustAction(req, env, act) {
     if (type === 'adv' && b.paid && price * lim > dc.v)
       st.push(d.prepare("INSERT INTO pay (cust_id, ts, amount, note) SELECT id, ?2, ?3, 'অগ্রিম' FROM cust WHERE token=?1").bind(tok, now, price * lim - dc.v));
     if (dc.v > 0)
-      st.push(d.prepare("INSERT INTO disc (cust_id, ts, amount, note) SELECT id, ?2, ?3, 'অগ্রিম' FROM cust WHERE token=?1").bind(tok, now, dc.v));
+      st.push(
+        d.prepare("INSERT INTO disc (cust_id, ts, amount, note) SELECT id, ?2, ?3, 'অগ্রিম' FROM cust WHERE token=?1").bind(tok, now, dc.v),
+        d.prepare('INSERT INTO lot (cust_id, ts, upto, n, amount) SELECT id, ?2, lim, lim, ?3 FROM cust WHERE token=?1').bind(tok, now, dc.v),
+      );
     await d.batch(st);
     return json({ ok: true, token: tok });
   }
@@ -936,6 +1024,8 @@ async function adminCustAction(req, env, act) {
     if (dc.v > 0) st.push(d.prepare("INSERT INTO disc (cust_id, ts, amount, note) SELECT ?1, ?2, ?3, 'অগ্রিম' WHERE changes()=1").bind(id, now, dc.v));
     if (type === 'adv' && b.paid && price * x.lim > dc.v)
       st.push(d.prepare("INSERT INTO pay (cust_id, ts, amount, note) SELECT ?1, ?2, ?3, 'অগ্রিম' WHERE changes()=1").bind(id, now, price * x.lim - dc.v));
+    // শর্ত: এই অনুরোধেরই ছাড়-সারি লেখা হয়ে থাকলে
+    if (dc.v > 0) st.push(d.prepare("INSERT INTO lot (cust_id, ts, upto, n, amount) SELECT id, ?2, lim, lim, ?3 FROM cust WHERE id=?1 AND EXISTS (SELECT 1 FROM disc WHERE cust_id=?1 AND ts=?2)").bind(id, now, dc.v));
     await d.batch(st);
     return json({ ok: true, token: x.token, lim: x.lim });
   }
@@ -979,14 +1069,18 @@ async function adminCustAction(req, env, act) {
     const st = [d.prepare('UPDATE cust SET lim=lim+?2 WHERE id=?1').bind(id, add)];
     if (x.type === 'adv' && b.paid && price * add > dc.v)
       st.push(d.prepare("INSERT INTO pay (cust_id, ts, amount, note) VALUES (?1, ?2, ?3, 'অগ্রিম (বাড়ানো)')").bind(id, now, price * add - dc.v));
-    if (dc.v > 0) st.push(d.prepare("INSERT INTO disc (cust_id, ts, amount, note) VALUES (?1, ?2, ?3, 'অগ্রিম (বাড়ানো)')").bind(id, now, dc.v));
+    if (dc.v > 0)
+      st.push(
+        d.prepare("INSERT INTO disc (cust_id, ts, amount, note) VALUES (?1, ?2, ?3, 'অগ্রিম (বাড়ানো)')").bind(id, now, dc.v),
+        d.prepare('INSERT INTO lot (cust_id, ts, upto, n, amount) SELECT id, ?2, lim, ?4, ?3 FROM cust WHERE id=?1').bind(id, now, dc.v, add),
+      );
     await d.batch(st);
     return json({ ok: true });
   }
   if (act === 'cancel') {
     // বাকি সব প্যাকেট বাতিল। সাধারণ: ছাড় বাতিল, নেওয়া প্যাকেট পুরো দামে। keep: ছাড় আনুপাতিক হারে থাকে।
     const x = await d
-      .prepare("SELECT type, lim, used, (SELECT COALESCE(SUM(price),0) FROM orders WHERE cust_id=c.id AND state='done') AS cost, (SELECT COALESCE(SUM(amount),0) FROM pay WHERE cust_id=c.id) AS paid, (SELECT COALESCE(SUM(amount),0) FROM disc WHERE cust_id=c.id) AS disc, (SELECT COUNT(*) FROM orders WHERE cust_id=c.id AND state='sent' AND ts>?2) AS pend FROM cust c WHERE id=?1")
+      .prepare("SELECT type, lim, used, (SELECT COALESCE(SUM(price),0) FROM orders WHERE cust_id=c.id AND state='done') AS cost, (SELECT COALESCE(SUM(amount),0) FROM pay WHERE cust_id=c.id) AS paid, (SELECT COALESCE(SUM(amount),0) FROM disc WHERE cust_id=c.id) AS disc, (SELECT COUNT(*) FROM orders WHERE cust_id=c.id AND state='sent' AND ts>?2) AS pend, (SELECT COALESCE(SUM(amount),0) FROM lot WHERE cust_id=c.id AND upto>c.used) AS dopen FROM cust c WHERE id=?1")
       .bind(id, now - PEND_MS)
       .first();
     if (!x) return bad('ক্রেতা নেই', 404);
@@ -994,8 +1088,14 @@ async function adminCustAction(req, env, act) {
     if (x.pend > 0) return bad('একটি প্যাকেট বের হচ্ছে। কয়েক মিনিট পরে চেষ্টা করুন');
     const n = x.lim - x.used;
     if (n <= 0) return bad('বাতিল করার মতো বাকি প্যাকেট নেই');
-    const gross = x.paid + x.disc;
-    const kept = b.keep && gross > 0 ? Math.round((x.disc * Math.min(x.cost, gross)) / gross) : 0;
+    const vc = voidCalc(x.paid, x.cost, x.disc, x.dopen);
+    let kept = vc.perm;
+    if (b.keep) {
+      // ছাড় রেখে: অসম্পূর্ণ প্রতিটি দফা থেকে নেওয়া অংশের অনুপাতে
+      const l = await d.prepare('SELECT upto, n, amount FROM lot WHERE cust_id=?1 AND upto>?2').bind(id, x.used).all();
+      for (const q of l.results) kept += Math.round((q.amount * Math.min(q.n, Math.max(0, x.used - q.upto + q.n))) / q.n);
+      kept = Math.min(x.disc, kept);
+    }
     const refund = refundOf(x.paid, x.cost, kept);
     // ছাড়ের কারণে যেন বাকি না দাঁড়ায়
     const newDisc = Math.min(x.disc, Math.max(kept, x.cost - x.paid));
@@ -1010,6 +1110,8 @@ async function adminCustAction(req, env, act) {
     // changes()=1: UPDATE সফল হলেই পরের সারি লেখা হয়
     if (newDisc !== x.disc) st.push(d.prepare('INSERT INTO disc (cust_id, ts, amount, note) SELECT ?1, ?2, ?3, ?4 WHERE changes()=1').bind(id, now, newDisc - x.disc, 'বাতিল'));
     if (refund > 0) st.push(d.prepare('INSERT INTO pay (cust_id, ts, amount, note) SELECT ?1, ?2, ?3, ?4 WHERE changes()=1').bind(id, now, -refund, b.keep ? 'ছাড় রেখে' : 'বাতিল'));
+    // অসম্পূর্ণ দফা বন্ধ; থেকে যাওয়া ছাড় এখন স্থায়ী (lim=used না হলে কিছু মোছে না)
+    st.push(d.prepare('DELETE FROM lot WHERE cust_id=?1 AND upto>(SELECT used FROM cust WHERE id=?1 AND lim=used)').bind(id));
     const res = await d.batch(st);
     return res[0].meta.changes === 1 ? json(info) : bad('হিসাব বদলে গেছে, আবার দেখে নিন');
   }
@@ -1038,7 +1140,7 @@ function csvRow(a) {
 }
 
 // ---------- backup / restore ----------
-const RUNTIME_KEYS = ['tg', 'tl', 'to', 'alive', 'ck'];
+const RUNTIME_KEYS = ['tg', 'tl', 'to', 'alive', 'ck', 'lotv', 'wsat'];
 async function adminBackup(env) {
   const d = env.DB;
   const r = await d.batch([
@@ -1048,6 +1150,7 @@ async function adminBackup(env) {
     d.prepare('SELECT id, cust_id, ts, amount, note FROM pay ORDER BY id'),
     d.prepare('SELECT id, ts, kind, info FROM log ORDER BY id'),
     d.prepare('SELECT id, cust_id, ts, amount, note FROM disc ORDER BY id'),
+    d.prepare('SELECT id, cust_id, ts, upto, n, amount FROM lot ORDER BY id'),
   ]);
   const data = {
     app: 'vending-cf',
@@ -1059,6 +1162,7 @@ async function adminBackup(env) {
     pay: r[3].results,
     log: r[4].results,
     disc: r[5].results,
+    lot: r[6].results,
   };
   const tz = (Number(env.TZ_H) || 0) * 3600000;
   const dt = new Date(Date.now() + tz).toISOString().slice(0, 16).replace(/[-:]/g, '').replace('T', '-');
@@ -1090,7 +1194,9 @@ async function adminRestore(req, env) {
   const A = (x) => (Array.isArray(x) ? x : null);
   const settings = A(b.settings), cust = A(b.cust), orders = A(b.orders), pay = A(b.pay), log = A(b.log);
   const disc = b.disc === undefined ? [] : A(b.disc); // পুরনো ব্যাকআপে ছাড় নেই
-  if (!settings || !cust || !orders || !pay || !log || !disc) return bad('ব্যাকআপে কিছু অংশ নেই');
+  const hasLot = b.lot !== undefined;
+  let lot = hasLot ? A(b.lot) : [];
+  if (!settings || !cust || !orders || !pay || !log || !disc || !lot) return bad('ব্যাকআপে কিছু অংশ নেই');
   const okSet = settings.every((x) => x && isS(x.k, 40) && isS(x.v, x.k === 'notice' ? 12000 : 2000) && !RUNTIME_KEYS.includes(x.k));
   const ids = new Set();
   const toks = new Set();
@@ -1109,11 +1215,18 @@ async function adminRestore(req, env) {
   const ds = new Map(); // ছাড়ে ঋণাত্মক সমন্বয়-সারি থাকতে পারে, তবে কারও মোট ছাড় শূন্যের নিচে নয়
   if (okD) for (const x of disc) ds.set(x.cust_id, (ds.get(x.cust_id) || 0) + x.amount);
   if (!okSet || !okC || !okO || !okP || !okL || !okD || [...ds.values()].some((v) => v < 0)) return bad('ব্যাকআপের তথ্য ঠিক নয়, কিছুই বদলানো হয়নি');
+  const okT = lot.every((x) => x && isI(x.id) && ids.has(x.cust_id) && isI(x.ts) && isI(x.upto) && isI(x.n) && x.n >= 1 && isI(x.amount));
+  if (!okT) return bad('ব্যাকআপের তথ্য ঠিক নয়, কিছুই বদলানো হয়নি');
+  if (!hasLot) {
+    const sp = settings.find((x) => x.k === 'price');
+    lot = deriveLots(cust, pay, disc, sp ? Number(sp.v) : Number(await setting(env, 'price')));
+  }
   const parts = [
     ...chunks(cust, 800).map((x) => ['INSERT INTO cust (id, token, name, phone, type, lim, used, status, created, given_at) SELECT json_extract(value,\'$.id\'), json_extract(value,\'$.token\'), json_extract(value,\'$.name\'), json_extract(value,\'$.phone\'), json_extract(value,\'$.type\'), json_extract(value,\'$.lim\'), json_extract(value,\'$.used\'), json_extract(value,\'$.status\'), json_extract(value,\'$.created\'), json_extract(value,\'$.given_at\') FROM json_each(?1)', x]),
     ...chunks(orders, 1500).map((x) => ['INSERT INTO orders (id, cust_id, price, ts, state) SELECT json_extract(value,\'$.id\'), json_extract(value,\'$.cust_id\'), json_extract(value,\'$.price\'), json_extract(value,\'$.ts\'), json_extract(value,\'$.state\') FROM json_each(?1)', x]),
     ...chunks(pay, 1500).map((x) => ['INSERT INTO pay (id, cust_id, ts, amount, note) SELECT json_extract(value,\'$.id\'), json_extract(value,\'$.cust_id\'), json_extract(value,\'$.ts\'), json_extract(value,\'$.amount\'), json_extract(value,\'$.note\') FROM json_each(?1)', x]),
     ...chunks(disc, 1500).map((x) => ['INSERT INTO disc (id, cust_id, ts, amount, note) SELECT json_extract(value,\'$.id\'), json_extract(value,\'$.cust_id\'), json_extract(value,\'$.ts\'), json_extract(value,\'$.amount\'), json_extract(value,\'$.note\') FROM json_each(?1)', x]),
+    ...chunks(lot, 1500).map((x) => ['INSERT INTO lot (id, cust_id, ts, upto, n, amount) SELECT json_extract(value,\'$.id\'), json_extract(value,\'$.cust_id\'), json_extract(value,\'$.ts\'), json_extract(value,\'$.upto\'), json_extract(value,\'$.n\'), json_extract(value,\'$.amount\') FROM json_each(?1)', x]),
     ...chunks(log, 2000).map((x) => ['INSERT INTO log (id, ts, kind, info) SELECT json_extract(value,\'$.id\'), json_extract(value,\'$.ts\'), json_extract(value,\'$.kind\'), json_extract(value,\'$.info\') FROM json_each(?1)', x]),
   ];
   if (parts.length > 35) return bad('ডেটা এত বড় যে এক ধাপে ফেরানো যাবে না, কিছুই বদলানো হয়নি');
@@ -1122,6 +1235,7 @@ async function adminRestore(req, env) {
     d.prepare('DELETE FROM orders'),
     d.prepare('DELETE FROM pay'),
     d.prepare('DELETE FROM disc'),
+    d.prepare('DELETE FROM lot'),
     d.prepare('DELETE FROM cust'),
     d.prepare('DELETE FROM log'),
     d.prepare("DELETE FROM cmds WHERE type='GO'"),
@@ -1143,10 +1257,11 @@ async function adminExport(env, what) {
   let name = '';
   if (what === 'customers') {
     name = 'customers';
-    rows.push(csvRow(['আইডি', 'নাম', 'ফোন', 'টোকেন', 'ধরন', 'সীমা', 'নিয়েছেন', 'মোট দাম', 'জমা', 'ছাড়', 'পাওনা(+)/অগ্রিম(-)', 'অবস্থা', 'তৈরি']));
+    rows.push(csvRow(['আইডি', 'নাম', 'ফোন', 'টোকেন', 'ধরন', 'সীমা', 'নিয়েছেন', 'মোট দাম', 'জমা', 'ছাড়', 'পাওনা(+)/অগ্রিম(-)', 'অবস্থা', 'তৈরি', 'স্থায়ী ছাড়', 'বাতিলে ফেরত']));
     const r = await d.prepare(CUST_SQL + "WHERE c.status<>'ready' ORDER BY c.id").bind(Date.now() - PEND_MS).all();
+    const vcs = (c) => voidCalc(c.paid, c.cost, c.disc, c.dopen);
     for (const c of r.results)
-      rows.push(csvRow([c.id, c.name, c.phone, c.token, c.type === 'adv' ? 'অগ্রিম' : 'বাকি', c.lim, c.used, c.cost, c.paid, c.disc, c.cost - c.paid - c.disc, c.status === 'off' ? 'বন্ধ' : 'চালু', fmt(c.created)]));
+      rows.push(csvRow([c.id, c.name, c.phone, c.token, c.type === 'adv' ? 'অগ্রিম' : 'বাকি', c.lim, c.used, c.cost, c.paid, c.disc, c.cost - c.paid - c.disc, c.status === 'off' ? 'বন্ধ' : 'চালু', fmt(c.created), vcs(c).perm, c.type === 'adv' && c.lim > c.used ? vcs(c).refund : 0]));
   } else if (what === 'sales') {
     name = 'sales';
     rows.push(csvRow(['সময়', 'ধরন', 'ক্রেতা', 'ফোন', 'দাম']));
@@ -1393,7 +1508,7 @@ function show(j){mask(true);if(j.bar)rB(j.bar);$('a').style.display='none';$('b'
  var d=j.cost-j.paid-(j.disc||0),h='<div class="r2"><span>নিয়েছেন</span><b>'+bn(j.used)+'টি (৳'+bn(j.cost)+')</b></div><div class="r2"><span>জমা দিয়েছেন</span><b>৳'+bn(j.paid+(j.back||0))+'</b></div>';
  if(j.back>0)h+='<div class="r2"><span>টাকা ফেরত পেয়েছেন</span><b>৳'+bn(j.back)+'</b></div>';
  if(j.disc>0)h+='<div class="r2"><span>ছাড় পেয়েছেন</span><b style="color:#b9e69c">৳'+bn(j.disc)+'</b></div>';
- if(j.disc>0&&j.lim>j.used)h+='<div class="r2"><span>বাতিল করলে ছাড় থাকবে না</span></div>';
+ if(j.lose>0&&j.lim>j.used)h+='<div class="r2"><span>বাতিল করলে ছাড় থাকবে না</span><b>৳'+bn(j.lose)+'</b></div>';
  if(j.disc>0&&j.lim>j.used){if(d>0)h+='<div class="r2"><span>বাকি আছে</span><b style="color:#ffc4b3">৳'+bn(d)+'</b></div>';
   h+='<div class="r2"><span>বাকি প্যাকেটের দাম</span><b>৳'+bn(j.remain)+'</b></div><div class="r2"><span>এখন বাতিল করলে ফেরত</span><b style="color:#b9e69c">৳'+bn(j.refund)+'</b></div>'}
  else if(d>0)h+='<div class="r2"><span>বাকি আছে</span><b style="color:#ffc4b3">৳'+bn(d)+'</b></div>';else if(d<0)h+='<div class="r2"><span>অগ্রিম আছে</span><b style="color:#b9e69c">৳'+bn(-d)+'</b></div>';else h+='<div class="r2"><span>হিসাব</span><b>সমান</b></div>';
@@ -1505,12 +1620,13 @@ function fd(t){return new Date(t).toLocaleString('bn-BD')}
 function api(u,d,cb){var o=d===null?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)};
  fetch(u,o).then(function(r){if(r.status==401&&u.indexOf('login')<0){location.reload();return}return r.json()}).then(function(j){if(j)cb(j)}).catch(function(){note('সংযোগ সমস্যা','error')})}
 function bnd(x){return String(x).replace(/[0-9]/g,function(d){return '০১২৩৪৫৬৭৮৯'.charAt(Number(d))})}
+function ago(s){return bnd(s<60?s+' সেকেন্ড':s<3600?Math.floor(s/60)+' মিনিট':s<86400?Math.floor(s/3600)+' ঘণ্টা '+Math.floor(s%3600/60)+' মিনিট':Math.floor(s/86400)+' দিন '+Math.floor(s%86400/3600)+' ঘণ্টা')}
 function due(c){var x=c.cost-c.paid-(c.disc||0);return x>0?'পাওনা ৳'+x:(x<0?'অগ্রিম জমা ৳'+(-x):'হিসাব সমান')}
 var FS=false;
 function ld(force){api('/admin/api/state',null,function(j){var h='<b>স্টক</b><br>';
  for(var i=0;i<j.stock.length;i+=2)h+='মোটর '+(i/2+1)+': সামনে '+(j.stock[i]=='1'?'আছে':'নেই')+', পেছনে '+(j.stock[i+1]=='1'?'আছে':'নেই')+' <button class="g sm" data-rm="'+(i/2+1)+'">রিফিল</button><br>';
  if(!j.stock)h+='এখনো তথ্য আসেনি<br>';
- var bs=$('bs');bs.textContent=j.ws?'● লাইভ':j.online?'● পোলিং':'● বিচ্ছিন্ন'+(j.age!==null?' ('+j.age+' সে.)':'');bs.className=j.ws?'on':j.online?'po':'off';
+ var bs=$('bs');bs.textContent=j.ws?'● লাইভ':j.online?'● পোলিং':'● বিচ্ছিন্ন'+(j.age!==null?' ('+ago(j.age)+')':'');bs.className=j.ws?'on':j.online?'po':'off';
  h+='<br>';
  h+='<b>আজকের বিক্রি:</b> '+(j.today.remote+j.today.local-j.today.refund)+' (দূর '+j.today.remote+', লোকাল '+j.today.local+(j.today.refund?', ফেরত '+j.today.refund:'')+')<br><br><b>শেষ ঘটনা</b><br>';
  j.log.forEach(function(x){h+=esc(fd(x.ts))+' — '+esc(K[x.kind]||x.kind)+(x.info?' ('+esc(x.info)+')':'')+'<br>'});
@@ -1537,7 +1653,7 @@ Array.prototype.forEach.call(document.querySelectorAll('#tabs button'),function(
 function pv(i,p){var v=$(i).value.trim(),m=$(p);if(!v){m.style.display='none';return}m.onload=function(){m.style.display='block'};m.onerror=function(){m.style.display='none'};m.src=v}
 $('lg').oninput=function(){pv('lg','lgp')};$('im').oninput=function(){pv('im','imp')};
 function oc(id){curC=id;api('/admin/api/customer?id='+id,null,function(j){if(!j.ok){note(j.msg,'error');return}var c=j.c;
- var h='<b>'+esc(c.name||'(নামহীন)')+'</b> '+esc(c.phone)+'<br>টোকেন: <b>'+esc(c.token)+'</b> | '+(c.type=='adv'?'অগ্রিম':'বাকি')+' | '+(c.status=='off'?'বন্ধ':'চালু')+'<br>নিয়েছেন '+c.used+' / সীমা '+c.lim+((c.disc>0&&c.lim>c.used)?(c.cost-c.paid-c.disc>0?' | '+due(c):'')+'<br>বাকি প্যাকেটের দাম ৳'+c.remain+'<br>এখন বাতিল করলে ফেরত ৳'+c.refund:' | '+due(c))+'<br>'
+ var h='<b>'+esc(c.name||'(নামহীন)')+'</b> '+esc(c.phone)+'<br>টোকেন: <b>'+esc(c.token)+'</b> | '+(c.type=='adv'?'অগ্রিম':'বাকি')+' | '+(c.status=='off'?'বন্ধ':'চালু')+'<br>নিয়েছেন '+c.used+' / সীমা '+c.lim+((c.disc>0&&c.lim>c.used)?(c.cost-c.paid-c.disc>0?' | '+due(c):'')+'<br>বাকি প্যাকেটের দাম ৳'+c.remain+'<br>এখন বাতিল করলে ফেরত ৳'+c.refund+(c.lose>0?'<br>বাতিল করলে ছাড় থাকবে না ৳'+c.lose:''):' | '+due(c))+'<br>'
  +'<input id=pa type=number inputmode=numeric placeholder="টাকা জমা (টাকা)"><input id=pn placeholder="নোট (ঐচ্ছিক)"><button id=pb>টাকা জমা</button><br>'
  +'<input id=ea type=number inputmode=numeric placeholder="সীমা বাড়ান (+প্যাকেট)">'
  +(c.type=='adv'?'<label style="display:block"><input id=ek type=checkbox checked style="width:auto"> অগ্রিমে টাকা পেয়েছি</label><div id=ebox>ছাড় (টাকা)<input id=ed type=number inputmode=numeric value=0 min=0><div id=esum style="font-weight:bold"></div><div class=s>বাতিল করলে ছাড় থাকবে না</div></div>':'')
@@ -1549,7 +1665,7 @@ function oc(id){curC=id;api('/admin/api/customer?id='+id,null,function(j){if(!j.
  j.orders.forEach(function(o){h+='<span class=s>'+esc(fd(o.ts))+' — '+(o.state=='done'?'১টি, ৳'+o.price:o.state=='refund'?'ফেরত (৳'+o.price+')':'ব্যর্থ')+'</span>'+(o.state=='done'?' <button class="r sm" data-o="'+o.id+'">ফেরত দিন</button>':'')+'<br>'});
  h+='<b>টাকা জমা</b><br>';
  j.pays.forEach(function(p){h+='<span class=s>'+esc(fd(p.ts))+' — '+(p.amount<0?'ফেরত ৳'+(-p.amount):'৳'+p.amount)+(p.note?' ('+esc(p.note)+')':'')+'</span><br>'});
- if(j.discs.length){h+='<b>ছাড় (মোট ৳'+c.disc+')</b><br>';j.discs.forEach(function(x){h+='<span class=s>'+esc(fd(x.ts))+' — '+(x.amount<0?'ছাড় বাতিল ৳'+(-x.amount):'৳'+x.amount)+'</span><br>'})}
+ if(j.discs.length){h+='<b>ছাড় (মোট ৳'+c.disc+', স্থায়ী ৳'+c.perm+')</b><br>';j.discs.forEach(function(x){h+='<span class=s>'+esc(fd(x.ts))+' — '+(x.amount<0?'ছাড় বাতিল ৳'+(-x.amount):'৳'+x.amount)+'</span><br>'})}
  var d=$('dt');d.innerHTML=h;d.style.display='block';d.scrollIntoView();
  $('pb').onclick=function(){act('pay',{id:id,amount:Number($('pa').value),note:$('pn').value})};
  function esum(){if(!$('ek'))return 0;var on=$('ek').checked;$('ebox').style.display=on?'block':'none';return on?sumLine(Number($('ea').value),$('ed').value,$('esum')):0}
