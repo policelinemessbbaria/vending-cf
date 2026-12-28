@@ -8,28 +8,35 @@ def G(p):
 def wo(h):
  raw=socket.socket()
  raw.settimeout(10)
- raw.connect(socket.getaddrinfo(h,443)[0][-1])
  try:
-  c=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-  c.verify_mode=ssl.CERT_NONE
-  s=c.wrap_socket(raw,server_hostname=h)
- except AttributeError:
-  s=ssl.wrap_socket(raw,server_hostname=h)
- k=binascii.b2a_base64(os.urandom(16)).strip().decode()
- q='GET /d/ws HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\nX-Key: %s\r\n\r\n'
- s.write((q%(h,k,cfg.DK)).encode())
- b=b''
- while b[-4:]!=b'\r\n\r\n':
-  x=s.read(1)
-  if not x:
-   raise OSError('hs')
-  b+=x
-  if len(b)>1500:
-   raise OSError('hs')
- if b' 101 ' not in b.split(b'\r\n')[0]+b' ':
-  raise OSError('hs '+str(b[:24]))
- raw.setblocking(False)
- return (s,raw)
+  raw.connect(socket.getaddrinfo(h,443)[0][-1])
+  try:
+   c=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+   c.verify_mode=ssl.CERT_NONE
+   s=c.wrap_socket(raw,server_hostname=h)
+  except AttributeError:
+   s=ssl.wrap_socket(raw,server_hostname=h)
+  k=binascii.b2a_base64(os.urandom(16)).strip().decode()
+  q='GET /d/ws HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\nX-Key: %s\r\n\r\n'
+  s.write((q%(h,k,cfg.DK)).encode())
+  b=b''
+  while b[-4:]!=b'\r\n\r\n':
+   x=s.read(1)
+   if not x:
+    raise OSError('hs')
+   b+=x
+   if len(b)>1500:
+    raise OSError('hs')
+  if b' 101 ' not in b.split(b'\r\n')[0]+b' ':
+   raise OSError('hs '+str(b[:24]))
+  raw.setblocking(False)
+  return (s,raw)
+ except Exception:
+  try:
+   raw.close()
+  except Exception:
+   pass
+  raise
 def wf(c,op,d):
  n=len(d)
  m=os.urandom(4)
@@ -80,21 +87,88 @@ def ws_recv(c):
  if op==1:
   return d.decode()
  return None
+def lg(m):
+ try:
+  try:
+   n=os.stat('wlog')[6]
+  except OSError:
+   n=0
+  if n>3000:
+   t=open('wlog').read()[-1500:]
+   f=open('wlog','w')
+   f.write(t)
+   f.close()
+  f=open('wlog','a')
+  f.write('%d %s'%(time.ticks_ms()//1000,m)+chr(10))
+  f.close()
+ except Exception:
+  pass
+def nets(skip=None):
+ L=[]
+ def add(t,a,b):
+  if a and a not in [x[1] for x in L]:
+   L.append((t,a,b))
+ add('S1',getattr(cfg,'S1',None),getattr(cfg,'P1',''))
+ try:
+  t=open('wifi.txt').read().split(chr(10))
+  add('W',t[0],t[1])
+ except Exception:
+  pass
+ add('S2',getattr(cfg,'S2',None),getattr(cfg,'P2',''))
+ add('S',getattr(cfg,'S',None),getattr(cfg,'P',''))
+ return L
 def run(g):
  w=network.WLAN(network.STA_IF)
  w.active(True)
  h=cfg.W.split('//')[1].split('/')[0]
- def cn():
-  if w.isconnected():
-   return
-  try:
-   getattr(cfg,'pick',lambda f:0)(1)
-   w.connect(cfg.S,cfg.P)
-  except OSError as e:
-   print('cn',e)
- cn()
  st=[g['last'],g.get('fails',0)]
- q=[]
+ try:
+  nl=[int(open('lq').read())]
+ except Exception:
+  nl=[0]
+ def lw():
+  if nl[0]>0:
+   f=open('lq','w')
+   f.write(str(nl[0]))
+   f.close()
+  else:
+   try:
+    os.remove('lq')
+   except OSError:
+    pass
+ LO=[time.ticks_ms()]
+ fc=[0]
+ K=[]
+ rp=[0,0]
+ okt=[None]
+ try:
+  t=open('wst').read().split(chr(10))
+  rp[:]=[int(x) for x in t[0].split()]
+  K.extend(t[1:])
+ except Exception:
+  pass
+ def ev(m,k=None):
+  okt[0]=None
+  k=k or m
+  if k in K or len(K)>=20:
+   rp[0]+=1
+   return
+  K.append(k)
+  lg(m)
+ def hit():
+  n=time.ticks_ms()
+  LO[0]=n
+  if okt[0] is None:
+   okt[0]=n
+  elif K and time.ticks_diff(n,okt[0])>300000:
+   if rp[0] or rp[1] or len(K)>1:
+    lg('ok 5min rep=%d reboot=%d'%(rp[0],rp[1]))
+   K.clear()
+   rp[:]=[0,0]
+   try:
+    os.remove('wst')
+   except OSError:
+    pass
  pend=['']
  lastid=['']
  snd=[None]
@@ -156,16 +230,19 @@ def run(g):
     snd2[0](m)
     sa[m]=n
     print('ack',m)
- def fl():
+ def acct():
   c=g['last']
   if c!=st[0]:
+   d=c-st[0]
    st[0]=c
    if pend[0]:
     ad('a:'+pend[0])
     pend[0]=''
     gx()
-   else:
-    q.append('l')
+    d-=1
+   if d>0:
+    nl[0]+=d
+    lw()
   f=g.get('fails',0)
   if f!=st[1]:
    st[1]=f
@@ -173,10 +250,13 @@ def run(g):
     ad('f:'+pend[0])
     pend[0]=''
     gx()
-  while q:
-   snd[0](q[0])
-   print('sent',q[0])
-   q.pop(0)
+ def fl():
+  acct()
+  while nl[0]>0:
+   snd[0]('l')
+   print('sent l')
+   nl[0]-=1
+   lw()
   sp()
  def cmd(t):
   if t[:2]=='GO':
@@ -233,6 +313,7 @@ def run(g):
     t=ws_recv(s)
     if t:
      rx=time.ticks_ms()
+     hit()
      cmd(t)
     elif t is None:
      time.sleep_ms(30)
@@ -242,6 +323,7 @@ def run(g):
      raise OSError('wifi')
   except Exception as e:
    print('ws',e)
+   ev('ws '+str(e)[:30].replace(chr(10),' '))
   snd[0]=hp
   snd2[0]=hp2
   try:
@@ -258,20 +340,99 @@ def run(g):
   if not ok:
    print('srv',t[:20])
   else:
+   hit()
    cmd(t)
- bad=0
+ def chk():
+  if time.ticks_diff(time.ticks_ms(),LO[0])>600000 and not g['busy'] and not g['req']:
+   acct()
+   ev('reset: 10 min no server, wifi=%d'%int(w.isconnected()))
+   rp[1]+=1
+   try:
+    f=open('wst','w')
+    f.write('%d %d'%(rp[0],rp[1])+chr(10)+chr(10).join(K))
+    f.close()
+   except Exception:
+    pass
+   print('reset: no server')
+   machine.reset()
+ def wcon():
+  try:
+   w.disconnect()
+  except Exception:
+   pass
+  try:
+   if fc[0] and fc[0]%3==0:
+    w.active(False)
+    time.sleep_ms(500)
+   w.active(True)
+  except Exception as e:
+   ev('act '+str(e)[:30])
+  time.sleep_ms(500)
+  acct()
+  seen=[]
+  try:
+   seen=[x[0] for x in w.scan()]
+  except Exception as e:
+   ev('scan '+str(e)[:30])
+  L=nets()
+  if not L:
+   time.sleep_ms(1500)
+   return
+  V=[x for x in L if x[1].encode() in seen]
+  C=V or L
+  tag,a,b=C[fc[0]%len(C)]
+  try:
+   w.connect(a,b)
+  except Exception as e:
+   ev('con '+str(e)[:30])
+  t0=time.ticks_ms()
+  while not w.isconnected() and time.ticks_diff(time.ticks_ms(),t0)<20000:
+   acct()
+   time.sleep_ms(500)
+  if w.isconnected():
+   ev('up '+tag)
+   fc[0]=0
+   return
+  try:
+   v=','.join([x[0] for x in V])
+   r='try %s seen=%s st=%s'%(tag,v or '-',w.status())
+   k=r if v else 'try '+tag+' none'
+  except Exception:
+   r=k='try '+tag
+  ev(r+' n=%d'%fc[0],k)
+  print(r)
+  fc[0]+=1
+  try:
+   w.disconnect()
+  except Exception:
+   pass
+ b=''
+ for x in ('S1','S2'):
+  if getattr(cfg,x,None)==getattr(cfg,'S',0):
+   b=x
+ ev('boot rst=%s cfgS=%s'%(getattr(machine,'reset_cause',lambda:'?')(),b or 'other'))
+ dn=None
+ if not w.isconnected():
+  dn=time.ticks_add(time.ticks_ms(),-10000)
  wsf=0
  pc=0
  while True:
   try:
+   chk()
    if not w.isconnected():
-    bad+=1
-    if bad%10==0:
-     cn()
-    print('no wifi')
-    time.sleep_ms(1500)
+    acct()
+    if dn is None:
+     dn=time.ticks_ms()
+     ev('wifi down')
+    if time.ticks_diff(time.ticks_ms(),dn)>=10000:
+     wcon()
+    else:
+     time.sleep_ms(1000)
     continue
-   bad=0
+   if dn is not None:
+    ev('wifi up')
+    dn=None
+    fc[0]=0
    if wsf<3:
     if wsmode():
      wsf=0
@@ -287,6 +448,7 @@ def run(g):
     time.sleep_ms(1500)
   except Exception as e:
    print('cloud',e)
+   ev('err '+type(e).__name__+' '+str(e)[:30].replace(chr(10),' '))
    time.sleep_ms(1500)
   gc.collect()
 def start(g):
